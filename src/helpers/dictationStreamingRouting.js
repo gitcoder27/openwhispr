@@ -7,7 +7,11 @@
 import { getEffectiveDictionaryWords } from "../utils/snippets.ts";
 import { resolveSarvamMode, sarvamKeyterms } from "../utils/sarvam.js";
 import { getProviderLanguageHint } from "../utils/languageSupport.ts";
-import { isOrukeetStreaming, isSelfHostedTranscription } from "./selfHostedTranscription.js";
+import {
+  isOrukeetStreaming,
+  isSelfHostedStreaming,
+  isSelfHostedTranscription,
+} from "./selfHostedTranscription.js";
 import { isStreamingOnlySelection, resolveByokModel } from "./transcriptionRoute.ts";
 import { registryData as modelRegistryData, subscribeRegistry } from "../models/registryData.js";
 import bundledRegistryData from "../models/modelRegistryData.json" with { type: "json" };
@@ -279,6 +283,9 @@ export function buildStreamingSessionOptions({
   }
   if (providerName === "orukeet") {
     options.model = ORUKEET_MODEL;
+    // The Self-hosted switch always means the user's own server, never a
+    // managed Cloud session, whatever cloud mode was left saved.
+    if (isSelfHostedStreaming(settings)) options.mode = "byok";
     if (options.mode !== "byok" && pipelineOptions) options.pipelineOptions = pipelineOptions;
     if (options.mode === "byok") {
       options.baseUrl = settings.remoteTranscriptionUrl || settings.cloudTranscriptionBaseUrl;

@@ -1156,6 +1156,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
   dictationRealtimeFinalize: (captureId) =>
     ipcRenderer.invoke("dictation-realtime-finalize", captureId),
   dictationRealtimeStop: (captureId) => ipcRenderer.invoke("dictation-realtime-stop", captureId),
+  getSelfHostedStreamStatus: () => ipcRenderer.invoke("get-self-hosted-stream-status"),
+  checkSelfHostedStreaming: (baseUrl) =>
+    ipcRenderer.invoke("check-self-hosted-streaming", { baseUrl }),
   onDictationRealtimePartial: registerListener(
     "dictation-realtime-partial",
     (callback) => (_event, data) => callback(data)

@@ -1244,6 +1244,7 @@ export interface SettingsState
   remoteTranscriptionUrl: string;
   remoteTranscriptionModel: string;
   selfHostedSttHeaders: Record<SelfHostedSttSurface, SelfHostedSttHeader[]>;
+  remoteTranscriptionStreaming: boolean;
   cleanupMode: InferenceMode;
   cleanupRemoteUrl: string;
   keepLocalModelLoaded: boolean;
@@ -1365,6 +1366,7 @@ export interface SettingsState
   setRemoteTranscriptionUrl: (url: string) => void;
   setRemoteTranscriptionModel: (model: string) => void;
   setSelfHostedSttHeaders: (surface: SelfHostedSttSurface, headers: SelfHostedSttHeader[]) => void;
+  setRemoteTranscriptionStreaming: (enabled: boolean) => void;
   setCleanupMode: (mode: InferenceMode) => void;
   setCleanupRemoteUrl: (url: string) => void;
   setKeepLocalModelLoaded: (value: boolean) => void;
@@ -2078,6 +2080,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
   remoteTranscriptionUrl: readString("remoteTranscriptionUrl", ""),
   remoteTranscriptionModel: readString("remoteTranscriptionModel", ""),
   selfHostedSttHeaders: { dictation: [], upload: [] },
+  remoteTranscriptionStreaming: readBoolean("remoteTranscriptionStreaming", false),
   cleanupMode: (() => {
     const v = readString("cleanupMode", "openwhispr");
     if (
@@ -2191,6 +2194,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
     set({ selfHostedSttHeaders: next });
     debouncedSaveSecret("selfHostedSttHeaders", serializeSelfHostedSttHeaders(next));
   },
+  setRemoteTranscriptionStreaming: createBooleanSetter("remoteTranscriptionStreaming"),
   setCleanupMode: createStringSetter("cleanupMode") as (mode: InferenceMode) => void,
   setCleanupRemoteUrl: createStringSetter("cleanupRemoteUrl"),
   setKeepLocalModelLoaded: createBooleanSetter("keepLocalModelLoaded"),

@@ -831,6 +831,7 @@ function TranscriptionSection({
               onModelChange={setRemoteTranscriptionModel}
               headers={selfHostedHeaders}
               onHeadersChange={(rows) => setSelfHostedSttHeaders("dictation", rows)}
+              streamingControls
             />
           )}
         </>

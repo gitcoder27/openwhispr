@@ -11,6 +11,8 @@ import { Button } from "./ui/button";
 import { ConnectionCheckAnnouncer } from "./ui/ConnectionCheckAnnouncer";
 import { ProviderCheckField } from "./ui/ProviderCheckField";
 import { usePanelVisible } from "./ui/usePanelVisible";
+import SelfHostedStreamingSettings from "./SelfHostedStreamingSettings";
+import { useSettingsStore } from "../stores/settingsStore";
 
 interface SelfHostedPanelProps {
   service: "transcription" | "reasoning";
@@ -21,6 +23,8 @@ interface SelfHostedPanelProps {
   /** This server's custom HTTP headers, editable when `onHeadersChange` is given. */
   headers?: SelfHostedSttHeader[];
   onHeadersChange?: (headers: SelfHostedSttHeader[]) => void;
+  /** Dictation only: the key, streaming switch and connection test. */
+  streamingControls?: boolean;
 }
 
 export default function SelfHostedPanel({
@@ -31,8 +35,12 @@ export default function SelfHostedPanel({
   onModelChange,
   headers,
   onHeadersChange,
+  streamingControls = false,
 }: SelfHostedPanelProps) {
   const { t } = useTranslation();
+  // A streaming server is asked with its key by Test connection; the model check is
+  // key-less and checks a field streaming doesn't use.
+  const streamingOn = useSettingsStore((s) => streamingControls && s.remoteTranscriptionStreaming);
   const urlHold = useFocusHold();
   const editing = useFocusHold();
   const visible = usePanelVisible();
@@ -70,6 +78,7 @@ export default function SelfHostedPanel({
       trimmedModel !== ORUKEET_MODEL &&
       // A header no server takes is shown on its row instead.
       problems.every((problem) => !problem) &&
+      !streamingOn &&
       // A hidden panel is not ready to ask; a shown one asks again, and the main process
       // answers a check it remembers at once.
       visible,
@@ -112,7 +121,7 @@ export default function SelfHostedPanel({
           spellCheck={false}
         />
       </div>
-      {onModelChange && (
+      {onModelChange && !streamingOn && (
         <div className="space-y-1.5">
           <label className="block text-xs font-medium text-foreground">{t("common.model")}</label>
           <ProviderCheckField
@@ -206,6 +215,7 @@ export default function SelfHostedPanel({
           </Button>
         </div>
       )}
+      {streamingControls && <SelfHostedStreamingSettings url={url} />}
     </div>
   );
 }

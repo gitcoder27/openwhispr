@@ -7,6 +7,7 @@ const {
 const { isLocalModelPolicyRefusal } = require("./localModelPolicyGate");
 const { OrukeetStreaming, MANAGED_STREAM_OPTIONS } = require("./orukeetStreaming");
 const { connectManagedOrukeet } = require("./orukeetCloudSession");
+const { checkSelfHostedStreaming } = require("./selfHostedStreamCheck");
 const {
   ipcMain,
   app,
@@ -12667,6 +12668,18 @@ class IPCHandlers {
 
     const DICTATION_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
     const ORUKEET_IDLE_TIMEOUT_MS = 60 * 1000;
+    // How the last self-hosted stream went, for Settings → Self-hosted. Kept in
+    // main so a stream that failed while the panel was closed still shows.
+    let selfHostedStreamStatus = null;
+    const recordSelfHostedStream = ({ outcome, error, audioSeconds, finalMs }) => {
+      selfHostedStreamStatus = {
+        outcome,
+        at: Date.now(),
+        ...(Number.isFinite(audioSeconds) ? { audioSeconds } : {}),
+        ...(Number.isFinite(finalMs) ? { finalMs } : {}),
+        ...(error ? { error: String(error.message || error).slice(0, 200) } : {}),
+      };
+    };
 
     // A managed Orukeet start owns the connection until its stop. Warmups are for
     // the next recording, so they neither replace this one's connection nor expire
@@ -12820,14 +12833,22 @@ class IPCHandlers {
                 pipelineOptions: options.pipelineOptions,
               });
             } else {
-              await streaming.connect({
-                apiKey: this.environmentManager.getCustomTranscriptionKey(),
-                headers:
-                  options.transcriptionMode === "self-hosted"
-                    ? selfHostedRequest("dictation").headers
-                    : {},
-                baseUrl: options.baseUrl,
-              });
+              streaming.selfHosted = options.transcriptionMode === "self-hosted";
+              try {
+                await streaming.connect({
+                  apiKey: this.environmentManager.getCustomTranscriptionKey(),
+                  headers:
+                    options.transcriptionMode === "self-hosted"
+                      ? selfHostedRequest("dictation").headers
+                      : {},
+                  baseUrl: options.baseUrl,
+                });
+              } catch (err) {
+                if (streaming.selfHosted) {
+                  recordSelfHostedStream({ outcome: "connect_failed", error: err });
+                }
+                throw err;
+              }
             }
             return;
           }
@@ -13923,12 +13944,32 @@ class IPCHandlers {
       ) {
         return { success: false, error: "No realtime recording to finalize" };
       }
+      const startedAt = performance.now();
       try {
-        return { success: true, ...(await streaming.finalize()) };
+        const result = await streaming.finalize();
+        if (streaming.selfHosted) {
+          recordSelfHostedStream({
+            outcome: "streamed",
+            audioSeconds: (result.audioBytesSent || 0) / 32000,
+            finalMs: Math.round(performance.now() - startedAt),
+          });
+        }
+        return { success: true, ...result };
       } catch (error) {
+        if (streaming.selfHosted) recordSelfHostedStream({ outcome: "failed", error });
         return { success: false, ...ipcErrorFields(error) };
       }
     });
+
+    ipcMain.handle("get-self-hosted-stream-status", () => selfHostedStreamStatus);
+
+    ipcMain.handle("check-self-hosted-streaming", async (_event, { baseUrl } = {}) =>
+      checkSelfHostedStreaming({
+        baseUrl,
+        apiKey: this.environmentManager.getCustomTranscriptionKey(),
+        headers: selfHostedRequest("dictation").headers,
+      })
+    );
 
     ipcMain.handle("dictation-realtime-stop", async (event, captureId) => {
       if (!ownsDictation(event, captureId)) return { success: true, text: "" };

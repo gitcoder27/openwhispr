@@ -273,6 +273,10 @@ const getMeetingTranscriptionOptions = () => {
         resolved.cloudTranscriptionProvider === "sarvam"
           ? getEffectiveDictionaryWords(state)
           : getKeytermDictionaryWords(state).filter(Boolean),
+      // Note Recording reuses dictation's self-hosted server (Settings shows that
+      // address); the key is read in the main process only.
+      remoteTranscriptionUrl: state.remoteTranscriptionUrl,
+      remoteTranscriptionModel: state.remoteTranscriptionModel,
     }),
     // A model revoked mid-start stays blank for main to refuse, not the default chosen above.
     ...(state.policyBlockedLocalScopes?.includes("meeting") ? { localModel: "" } : {}),

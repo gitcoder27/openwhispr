@@ -5,7 +5,8 @@ const {
   listRunnableLocalModels,
 } = require("../models/registryData.js");
 const { isLocalModelPolicyRefusal } = require("./localModelPolicyGate");
-const { OrukeetStreaming, MANAGED_STREAM_OPTIONS } = require("./orukeetStreaming");
+const { OrukeetStreaming, MANAGED_STREAM_OPTIONS, streamingUrl } = require("./orukeetStreaming");
+const { createSelfHostedMeetingSession } = require("./selfHostedMeetingSession");
 const { connectManagedOrukeet } = require("./orukeetCloudSession");
 const { checkSelfHostedStreaming } = require("./selfHostedStreamCheck");
 const {
@@ -268,7 +269,11 @@ const {
   partitionOverlappingPendingMicFinals,
 } = require("./meetingMicHoldback");
 const { fragmentFilterLanguages, isWrongScriptFragment } = require("./meetingFragmentFilter");
-const { localBufferEntry, describeLocalChunk } = require("./meetingLocalChunk");
+const {
+  bufferDurationMs,
+  localBufferEntry,
+  describeLocalChunk,
+} = require("./meetingLocalChunk");
 const {
   computeChunkStats,
   resolveMicChunkAction,
@@ -10349,6 +10354,18 @@ class IPCHandlers {
     // Must outlast one local transcription cycle so a straddling remote
     // utterance's next-cycle system transcript can confirm buffered echo.
     const LOCAL_RISKY_MIC_SEGMENT_HOLDBACK_MS = LOCAL_MEETING_CHUNK_INTERVAL_MS + 1000;
+    // Self-hosted chunks are cut at pauses (3–15 s) and sent oldest audio first,
+    // system ahead of a near-simultaneous mic chunk, so the system text that
+    // confirms a risky mic segment usually lands within one short chunk.
+    const SELF_HOSTED_RISKY_MIC_SEGMENT_HOLDBACK_MS = 8000;
+    // main → renderer sentinels (MeetingRecordingMount's MEETING_ERROR_KEYS).
+    const SELF_HOSTED_MEETING_NOTICES = {
+      unauthorized: "selfHostedUnauthorized",
+      not_found: "selfHostedNotFound",
+      unreachable: "selfHostedUnreachable",
+      audio_dropped: "selfHostedAudioDropped",
+      drain_incomplete: "selfHostedDrainIncomplete",
+    };
     const RACING_MIC_RETRACT_WINDOW_MS = 4000;
 
     const buildNearbyTranscriptCandidates = (
@@ -11581,6 +11598,10 @@ class IPCHandlers {
     // the next session and send them to no window.
     let meetingLocalTranscribePromise = null;
     let decodingSystemAudioStart = null;
+    // Self-hosted meetings run in local mode (same buffering, gate, holdback and
+    // diarization) but send pause-cut chunks to the server instead of an
+    // on-device engine; this session owns the segmenter and request queue.
+    let meetingSelfHostedSession = null;
     let meetingPendingMicChunks = [];
     let meetingPendingMicFinals = [];
     let meetingPendingMicFinalTimer = null;
@@ -11665,7 +11686,18 @@ class IPCHandlers {
         // Local STT timestamps each batch with wall time, not a sample cursor.
         // Large synthetic gaps would dilute speech and inflate the next batch.
         if (synthetic) return;
-        meetingLocalBuffers[source].push(localBufferEntry(buffer, { capturedAt, receivedAt }));
+        const entry = localBufferEntry(buffer, { capturedAt, receivedAt });
+        if (meetingSelfHostedSession) {
+          // The segmenter places its chunks on the audio timeline: each piece is
+          // anchored at the time its last sample was captured.
+          meetingSelfHostedSession.pushAudio(
+            source,
+            buffer,
+            entry.startAt + bufferDurationMs(buffer)
+          );
+          return;
+        }
+        meetingLocalBuffers[source].push(entry);
         return;
       }
 
@@ -12009,6 +12041,138 @@ class IPCHandlers {
       return started;
     };
 
+    // Everything a batch-transcribed meeting chunk goes through once it has
+    // text: echo suppression, duplicate checks, holdback and the segment event.
+    // Shared by the on-device engines and the self-hosted server.
+    // Everything a batch-transcribed meeting chunk goes through once it has
+    // text: script filtering, echo suppression, duplicate checks, holdback and
+    // the segment event. Shared by the on-device engines and the self-hosted
+    // server. Times are on the audio timeline: `audioStartedAt`/`audioEndedAt`
+    // span the chunk, `speechStartAt`/`speechEndAt` its audible part.
+    const deliverBatchMeetingTranscript = ({
+      source,
+      text,
+      audioStartedAt,
+      audioEndedAt,
+      speechStartAt = audioStartedAt,
+      speechEndAt = audioEndedAt,
+      holdbackMs,
+    }) => {
+      if (isWrongScriptFragment(text, fragmentFilterLanguages(meetingConnectionOptions))) {
+        debugLogger.debug("Dropping wrong-script local meeting fragment", { source });
+        return;
+      }
+      // Logs carry lengths only: transcript text never reaches the log file.
+      let micSuppression = null;
+      if (source === "mic") {
+        micSuppression = shouldSuppressMicTranscriptSegment(audioStartedAt, audioEndedAt);
+        debugLogger.debug("Local meeting transcription candidate", {
+          source,
+          chars: text.length,
+          suppress: micSuppression.suppress,
+          reason: micSuppression.reason,
+          hasBleedEvidence: micSuppression.hasBleedEvidence,
+          likelyRenderBleed: micSuppression.likelyRenderBleed,
+          averageCorrelation: micSuppression.averageCorrelation?.toFixed(3),
+          averageResidual: micSuppression.averageResidual?.toFixed(3),
+        });
+        if (micSuppression.suppress) {
+          debugLogger.debug("Suppressing contaminated local mic segment", {
+            reason: micSuppression.reason,
+            averageCorrelation: micSuppression.averageCorrelation?.toFixed(3),
+            averageResidual: micSuppression.averageResidual?.toFixed(3),
+            chars: text.length,
+          });
+          return;
+        }
+
+        if (shouldSkipDuplicateMicSegment(text, speechStartAt, micSuppression)) {
+          debugLogger.debug("Skipping duplicate local mic segment that matches system audio", {
+            chars: text.length,
+            averageCorrelation: micSuppression.averageCorrelation?.toFixed(3),
+            averageResidual: micSuppression.averageResidual?.toFixed(3),
+          });
+          return;
+        }
+      } else {
+        debugLogger.debug("Local meeting transcription candidate", {
+          source,
+          chars: text.length,
+        });
+      }
+
+      if (source === "system") {
+        const pending = removePendingMicFinalsFor(text, speechStartAt);
+        if (pending.length > 0) {
+          debugLogger.debug(
+            "Dropping buffered local mic segments after system transcript arrived",
+            {
+              count: pending.length,
+              chars: text.length,
+            }
+          );
+        }
+
+        const retracted = removeRacingMicEntriesFor(text, speechStartAt);
+        for (const stale of retracted) {
+          if (meetingLocalWin && !meetingLocalWin.isDestroyed()) {
+            meetingLocalWin.webContents.send("meeting-transcription-segment", {
+              text: stale.text,
+              source: "mic",
+              type: "retract",
+              timestamp: stale.timestamp,
+            });
+          }
+        }
+      }
+
+      const sendLocalSegment = (channel, payload) => {
+        if (channel !== "meeting-transcription-segment") {
+          return;
+        }
+
+        if (meetingLocalWin && !meetingLocalWin.isDestroyed()) {
+          meetingLocalWin.webContents.send(channel, payload);
+        }
+      };
+
+      if (source === "mic" && hasRiskyMicDuplicateProfile(micSuppression)) {
+        debugLogger.debug("Buffering risky local mic segment before renderer commit", {
+          chars: text.length,
+          holdbackMs,
+          reason: micSuppression?.reason,
+          hasBleedEvidence: micSuppression?.hasBleedEvidence,
+        });
+        queuePendingMicFinal({
+          text,
+          timestamp: speechStartAt,
+          micSuppression,
+          holdbackMs,
+          emit: () =>
+            sendMeetingFinalSegment({
+              text,
+              source,
+              timestamp: speechStartAt,
+              endTimestamp: speechEndAt,
+              micSuppression,
+              send: sendLocalSegment,
+              includeInLocalTranscript: true,
+            }),
+        });
+        return;
+      }
+
+      sendMeetingFinalSegment({
+        text,
+        source,
+        timestamp: speechStartAt,
+        endTimestamp: speechEndAt,
+        micSuppression,
+        send: sendLocalSegment,
+        includeInLocalTranscript: true,
+      });
+    };
+
     const transcribeLocalMeetingChunk = async (source) => {
       if (this._meetingAdmission?.activeRefusal()) return;
       const chunk = describeLocalChunk(meetingLocalBuffers[source]);
@@ -12081,118 +12245,14 @@ class IPCHandlers {
         assertMeetingAllowed();
 
         if (result?.success && result.text?.trim()) {
-          const text = result.text.trim();
-          if (isWrongScriptFragment(text, fragmentFilterLanguages(meetingConnectionOptions))) {
-            debugLogger.debug("Dropping wrong-script local meeting fragment", { source });
-            return;
-          }
-          let micSuppression = null;
-          if (source === "mic") {
-            micSuppression = shouldSuppressMicTranscriptSegment(chunk.startAt, chunk.endAt);
-            debugLogger.debug("Local meeting transcription candidate", {
-              source,
-              text: text.slice(0, 80),
-              suppress: micSuppression.suppress,
-              reason: micSuppression.reason,
-              hasBleedEvidence: micSuppression.hasBleedEvidence,
-              likelyRenderBleed: micSuppression.likelyRenderBleed,
-              averageCorrelation: micSuppression.averageCorrelation?.toFixed(3),
-              averageResidual: micSuppression.averageResidual?.toFixed(3),
-            });
-            if (micSuppression.suppress) {
-              debugLogger.debug("Suppressing contaminated local mic segment", {
-                reason: micSuppression.reason,
-                averageCorrelation: micSuppression.averageCorrelation?.toFixed(3),
-                averageResidual: micSuppression.averageResidual?.toFixed(3),
-                text: text.slice(0, 80),
-              });
-              return;
-            }
-
-            if (shouldSkipDuplicateMicSegment(text, chunk.speechStartAt, micSuppression)) {
-              debugLogger.debug("Skipping duplicate local mic segment that matches system audio", {
-                text: text.slice(0, 80),
-                averageCorrelation: micSuppression.averageCorrelation?.toFixed(3),
-                averageResidual: micSuppression.averageResidual?.toFixed(3),
-              });
-              return;
-            }
-          } else {
-            debugLogger.debug("Local meeting transcription candidate", {
-              source,
-              text: text.slice(0, 80),
-            });
-          }
-
-          if (source === "system") {
-            const pending = removePendingMicFinalsFor(text, chunk.speechStartAt);
-            if (pending.length > 0) {
-              debugLogger.debug(
-                "Dropping buffered local mic segments after system transcript arrived",
-                {
-                  count: pending.length,
-                  text: text.slice(0, 80),
-                }
-              );
-            }
-
-            const retracted = removeRacingMicEntriesFor(text, chunk.speechStartAt);
-            for (const stale of retracted) {
-              if (meetingLocalWin && !meetingLocalWin.isDestroyed()) {
-                meetingLocalWin.webContents.send("meeting-transcription-segment", {
-                  text: stale.text,
-                  source: "mic",
-                  type: "retract",
-                  timestamp: stale.timestamp,
-                });
-              }
-            }
-          }
-
-          const sendLocalSegment = (channel, payload) => {
-            if (channel !== "meeting-transcription-segment") {
-              return;
-            }
-
-            if (meetingLocalWin && !meetingLocalWin.isDestroyed()) {
-              meetingLocalWin.webContents.send(channel, payload);
-            }
-          };
-
-          if (source === "mic" && hasRiskyMicDuplicateProfile(micSuppression)) {
-            debugLogger.debug("Buffering risky local mic segment before renderer commit", {
-              text: text.slice(0, 80),
-              holdbackMs: LOCAL_RISKY_MIC_SEGMENT_HOLDBACK_MS,
-              reason: micSuppression?.reason,
-              hasBleedEvidence: micSuppression?.hasBleedEvidence,
-            });
-            queuePendingMicFinal({
-              text,
-              timestamp: chunk.speechStartAt,
-              micSuppression,
-              holdbackMs: LOCAL_RISKY_MIC_SEGMENT_HOLDBACK_MS,
-              emit: () =>
-                sendMeetingFinalSegment({
-                  text,
-                  source,
-                  timestamp: chunk.speechStartAt,
-                  endTimestamp: chunk.speechEndAt,
-                  micSuppression,
-                  send: sendLocalSegment,
-                  includeInLocalTranscript: true,
-                }),
-            });
-            return;
-          }
-
-          sendMeetingFinalSegment({
-            text,
+          deliverBatchMeetingTranscript({
             source,
-            timestamp: chunk.speechStartAt,
-            endTimestamp: chunk.speechEndAt,
-            micSuppression,
-            send: sendLocalSegment,
-            includeInLocalTranscript: true,
+            text: result.text.trim(),
+            audioStartedAt: chunk.startAt,
+            audioEndedAt: chunk.endAt,
+            speechStartAt: chunk.speechStartAt,
+            speechEndAt: chunk.speechEndAt,
+            holdbackMs: LOCAL_RISKY_MIC_SEGMENT_HOLDBACK_MS,
           });
         }
       } catch (error) {
@@ -12213,7 +12273,77 @@ class IPCHandlers {
     };
 
     const oldestPendingLocalSystemAudio = () =>
-      decodingSystemAudioStart ?? meetingLocalBuffers.system[0]?.startAt;
+      meetingSelfHostedSession
+        ? meetingSelfHostedSession.oldestPendingAt("system")
+        : (decodingSystemAudioStart ?? meetingLocalBuffers.system[0]?.startAt);
+
+    const notifySelfHostedMeeting = (code) => {
+      const sentinel = SELF_HOSTED_MEETING_NOTICES[code];
+      if (!sentinel || !meetingLocalWin || meetingLocalWin.isDestroyed()) return;
+      meetingLocalWin.webContents.send("meeting-transcription-error", sentinel);
+    };
+
+    // Throws `selfHostedUrlInvalid` for an address the dictation stream would refuse too.
+    const createMeetingSelfHostedSession = (options) => {
+      let session = null;
+      try {
+        session = createSelfHostedMeetingSession({
+          baseUrl: options.baseUrl,
+          // Read per request, so a key saved mid-meeting is used from the next chunk.
+          getApiKey: () => this.environmentManager.getCustomTranscriptionKey(),
+          // Note Recording posts to dictation's server, so it sends dictation's
+          // custom headers (and refuses redirects once one is set).
+          getRequestOptions: () => selfHostedRequest("dictation"),
+          language: options.language || null,
+          model: options.model || null,
+          streamingUrl,
+          gate: (source, { pcm16k, chunk }) => {
+            const { rms, peak, sampleCount } = computeChunkStats(pcm16k);
+            const verdict = resolveMicChunkAction({
+              mode: "local",
+              source,
+              rms,
+              peak,
+              sampleCount,
+              isSystemSpeaking: () => meetingEchoLeakDetector.isSystemSpeaking(chunk.startAt),
+            });
+            return { send: verdict.action !== "skip", reason: verdict.reason };
+          },
+          onTranscript: ({ source, text, startAt, endAt, speechStartAt, speechEndAt }) => {
+            // A request that outlives a revocation or the session delivers nothing.
+            if (meetingSelfHostedSession !== session) return;
+            if (
+              this._audioFeaturePolicy.activeFailure("meeting") ||
+              this._meetingAdmission?.activeRefusal()
+            )
+              return;
+            deliverBatchMeetingTranscript({
+              source,
+              text,
+              audioStartedAt: startAt,
+              audioEndedAt: endAt,
+              // Where the speech sits on the audio timeline, not when the answer came.
+              speechStartAt: Math.round(speechStartAt ?? startAt),
+              speechEndAt: Math.round(speechEndAt ?? endAt),
+              holdbackMs: SELF_HOSTED_RISKY_MIC_SEGMENT_HOLDBACK_MS,
+            });
+          },
+          onNotice: (code, detail) => {
+            if (meetingSelfHostedSession !== session) return;
+            debugLogger.info("Self-hosted meeting transcription notice", { code, ...detail });
+            notifySelfHostedMeeting(code);
+          },
+          log: (level, message, data) => {
+            const write = debugLogger[level] || debugLogger.debug;
+            write.call(debugLogger, message, data, "meeting");
+          },
+        });
+      } catch (error) {
+        debugLogger.warn("Self-hosted meeting URL rejected", { error: error.message }, "meeting");
+        throw new Error("selfHostedUrlInvalid");
+      }
+      return session;
+    };
 
     const transcribeAllLocalBuffers = () => {
       if (this._audioFeaturePolicy.activeFailure("meeting")) return Promise.resolve();
@@ -12276,6 +12406,8 @@ class IPCHandlers {
       this._activeMeetingNoteId = null;
       meetingLocalMode = false;
       meetingLocalBuffers = { mic: [], system: [] };
+      meetingSelfHostedSession?.abort();
+      meetingSelfHostedSession = null;
       if (meetingDiarizationStream) {
         meetingDiarizationStream.end();
         meetingDiarizationStream = null;
@@ -12916,6 +13048,16 @@ class IPCHandlers {
         return { success: true };
       }
 
+      // Batch requests need no warm connection; just refuse an unusable address early.
+      if (options.provider === "self-hosted") {
+        try {
+          createSelfHostedMeetingSession({ baseUrl: options.baseUrl, streamingUrl }).abort();
+          return { success: true };
+        } catch {
+          return { success: false, error: "selfHostedUrlInvalid" };
+        }
+      }
+
       const { mode: systemAudioMode } = await getMeetingSystemAudioPlan();
       const requestedConnectionKey = getMeetingConnectionKey(options);
       assertMeetingCredential(options, startingKey);
@@ -12955,7 +13097,7 @@ class IPCHandlers {
     handleAudioFeature("meeting-transcription-prepare", "meeting", prepareMeetingTranscription);
 
     ipcMain.handle("meeting-transcription-cancel", async () => {
-      if (isMeetingStreamingConnected() || meetingLocalTimer) {
+      if (isMeetingStreamingConnected() || meetingLocalTimer || meetingSelfHostedSession) {
         return { success: false, reason: "recording-active" };
       }
       meetingTranscriptionPrepareInProgress = false;
@@ -13099,25 +13241,32 @@ class IPCHandlers {
           });
         }
 
-        if (options.provider === "local") {
+        if (options.provider === "local" || options.provider === "self-hosted") {
+          const selfHosted = options.provider === "self-hosted";
+          // Before any state changes, so a bad address leaves nothing to roll back.
+          const selfHostedSession = selfHosted ? createMeetingSelfHostedSession(options) : null;
           await disconnectMeetingStreaming();
           // The reset clears the options and window this start already chose.
           meetingConnectionOptions = options;
           meetingConnectionWin = BrowserWindow.fromWebContents(event.sender);
           meetingLocalMode = true;
-          meetingLocalProvider = options.localProvider || "whisper";
-          meetingLocalModel = options.localModel || null;
+          meetingLocalProvider = selfHosted ? "self-hosted" : options.localProvider || "whisper";
+          meetingLocalModel = selfHosted ? null : options.localModel || null;
           meetingLocalLanguage = options.language || null;
           meetingLocalWin = BrowserWindow.fromWebContents(event.sender);
           meetingLocalBuffers = { mic: [], system: [] };
           meetingLocalTranscript = "";
+          meetingSelfHostedSession = selfHostedSession;
 
           await startLiveSpeakerIdentification(meetingLocalWin, systemAudioMode);
           await startMeetingAec(systemAudioMode);
 
-          meetingLocalTimer = setInterval(() => {
-            transcribeAllLocalBuffers();
-          }, LOCAL_MEETING_CHUNK_INTERVAL_MS);
+          // Self-hosted chunks are cut by the session as audio arrives, not on a clock.
+          if (!selfHosted) {
+            meetingLocalTimer = setInterval(() => {
+              transcribeAllLocalBuffers();
+            }, LOCAL_MEETING_CHUNK_INTERVAL_MS);
+          }
 
           ({ systemAudioMode, systemAudioStrategy } = await startMeetingSystemAudio(
             event,
@@ -13128,6 +13277,7 @@ class IPCHandlers {
 
           debugLogger.debug("Meeting transcription started in local mode", {
             provider: meetingLocalProvider,
+            ...(selfHosted ? { host: new URL(selfHostedSession.url).host } : {}),
             systemAudioMode,
             systemAudioStrategy,
           });
@@ -13503,6 +13653,8 @@ class IPCHandlers {
         clearInterval(meetingLocalTimer);
         meetingLocalTimer = null;
       }
+      // No more audio leaves for the server once the policy refuses the meeting.
+      meetingSelfHostedSession?.abort();
       // An attendee-policy stop has already been sent to the owning renderer by session ID.
       if (wasActive && !expectedSessionId)
         broadcastToWindows("meeting-transcription-error", reason);
@@ -13555,7 +13707,12 @@ class IPCHandlers {
         if (meetingLocalMode) {
           try {
             await settleLocalMeetingTranscription();
-            if (!this._audioFeaturePolicy.activeFailure("meeting"))
+            if (meetingSelfHostedSession) {
+              // Cut the tails and wait (bounded) for queued chunks before the
+              // transcript and diarization are captured.
+              const drained = await meetingSelfHostedSession.finish();
+              if (drained.abandoned > 0) notifySelfHostedMeeting("drain_incomplete");
+            } else if (!this._audioFeaturePolicy.activeFailure("meeting"))
               await transcribeAllLocalBuffers();
           } catch (err) {
             debugLogger.error("Local meeting final transcription failed", { error: err.message });

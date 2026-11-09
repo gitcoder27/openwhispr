@@ -312,7 +312,7 @@ function meetingRowsHarness({ holdMic = false } = {}) {
   vm.runInContext(
     `
     ${meetingSection("const appendMeetingLocalTranscript =", "function flushPendingMicFinals(")}
-    ${meetingSection("const transcribeLocalMeetingChunk =", "const transcribeAllLocalBuffers =")}
+    ${meetingSection("const deliverBatchMeetingTranscript =", "const transcribeAllLocalBuffers =")}
     ${meetingSection("const attachMeetingStreamingHandlers =", "const resetMeetingReconnectAudio =")}
     globalThis.transcribeLocal = transcribeLocalMeetingChunk;
     globalThis.attachStreaming = attachMeetingStreamingHandlers;

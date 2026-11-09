@@ -33,6 +33,8 @@ function policyRefusalKey(snapshot) {
 
 function realtimeSelection(options = {}, provider = options.provider ?? "openai-realtime") {
   if (provider === "local") return { mode: "local", provider };
+  // Note Recording on the user's own server (selfHostedMeetingSession.js).
+  if (provider === "self-hosted") return { mode: "self-hosted", provider };
   if (provider === "enterprise-realtime")
     return { mode: "enterprise", provider: options.managedContext?.provider };
   const byok = options.mode === "byok" || SAVED_KEY_PROVIDERS.has(provider);

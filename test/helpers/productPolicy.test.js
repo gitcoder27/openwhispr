@@ -209,3 +209,23 @@ test("policy judges a saved-key provider as bring-your-own-key whatever mode the
     );
   }
 });
+
+test("policy judges a self-hosted Note Recording as self-hosted mode, not OpenWhispr Cloud", () => {
+  const { productOperationAllowed, realtimeSelection } = require("../../src/helpers/productPolicy");
+
+  assert.deepEqual(realtimeSelection({ provider: "self-hosted" }), {
+    mode: "self-hosted",
+    provider: "self-hosted",
+  });
+
+  const policy = defaultDevicePolicy();
+  const snapshot = { success: true, managed: true, policy };
+  const start = (allowedModes) => {
+    policy.transcription.allowedModes = allowedModes;
+    return productOperationAllowed(snapshot, "1.11.2", "meeting-transcription", [
+      { provider: "self-hosted", baseUrl: "http://127.0.0.1:8770" },
+    ]);
+  };
+  assert.equal(start(["self-hosted"]), true);
+  assert.equal(start(["openwhispr"]), false);
+});

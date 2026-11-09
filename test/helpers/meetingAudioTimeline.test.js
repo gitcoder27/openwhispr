@@ -90,6 +90,7 @@ function harness({ native = true, local = false } = {}) {
     meetingLocalMode: local,
     localBufferEntry,
     meetingLocalBuffers: { mic: [], system: [] },
+    meetingSelfHostedSession: null,
     meetingSendCounts: { mic: 0, system: 0 },
     _meetingSystemStreaming: { sendAudio: (buffer) => streamed.push(buffer) },
     meetingReconnectAudioBuffers: { mic: [], system: [] },

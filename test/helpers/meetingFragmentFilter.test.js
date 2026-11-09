@@ -328,6 +328,9 @@ function localHarness({ language, text }) {
     isSherpaLocalProvider: () => false,
     assertMeetingAllowed: () => {},
     debugLogger: { debug() {} },
+    meetingLocalWin: null,
+    LOCAL_RISKY_MIC_SEGMENT_HOLDBACK_MS: 1200,
+    queuePendingMicFinal: () => {},
     removePendingMicFinalsFor: () => [],
     removeRacingMicEntriesFor: () => [],
     sendMeetingFinalSegment: (segment) => finals.push(segment.text),
@@ -335,6 +338,7 @@ function localHarness({ language, text }) {
   vm.createContext(context);
   vm.runInContext(
     `(function () {
+      ${sliceBetween("const deliverBatchMeetingTranscript = ", "const transcribeLocalMeetingChunk = ")}
       ${sliceBetween("const transcribeLocalMeetingChunk = ", "const transcribeAllLocalBuffers =")}
       this.transcribe = transcribeLocalMeetingChunk;
     }).call(self);`,

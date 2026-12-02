@@ -1,3 +1,6 @@
+// voice-stt's live stream subprotocol; voiceSttStreaming.js (main) speaks it.
+export const VOICE_STT_V2_PROTOCOL = "voice-stt.v2";
+
 export function isSelfHostedTranscription(settings) {
   const mode =
     typeof settings?.transcriptionMode === "string" ? settings.transcriptionMode.trim() : "";
@@ -34,14 +37,29 @@ export function isSelfHostedStreaming(settings) {
   return isSelfHostedTranscription(settings) && settings?.remoteTranscriptionStreaming === true;
 }
 
+// voice-stt v2's live stream (/ws/stream): partials and VAD while the user
+// speaks. It needs no key when the server has none, and falls back to the v1
+// stream (when that switch is on too) or to the upload when the server has no
+// live stream.
+export function isSelfHostedLiveStreaming(settings) {
+  return isSelfHostedTranscription(settings) && settings?.remoteTranscriptionLiveStreaming === true;
+}
+
 // A batch self-hosted server stays key-less: the custom key slot may hold a
 // leftover from an abandoned Custom setup. Only a server the user switched to
-// streaming, where the panel shows that key, is sent it.
+// streaming, where the panel shows that key, is sent it. A live-streaming
+// server's uploads (its fallback) carry the key when one is saved.
 export function selfHostedSendsApiKey(settings) {
-  return isOrukeetEndpoint(settings) || isSelfHostedStreaming(settings);
+  return (
+    isOrukeetEndpoint(settings) ||
+    isSelfHostedStreaming(settings) ||
+    (isSelfHostedLiveStreaming(settings) &&
+      typeof settings?.customTranscriptionApiKey === "string" &&
+      settings.customTranscriptionApiKey.trim().length > 0)
+  );
 }
 
 export function isOrukeetStreaming(settings) {
-  if (isSelfHostedStreaming(settings)) return true;
+  if (isSelfHostedStreaming(settings) || isSelfHostedLiveStreaming(settings)) return true;
   return settings?.cloudTranscriptionMode === "byok" && isOrukeetEndpoint(settings);
 }

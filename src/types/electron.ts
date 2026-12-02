@@ -1813,6 +1813,7 @@ export interface SelfHostedStreamStatus {
 
 export type SelfHostedCheckError =
   | "unauthorized"
+  | "not_ready"
   | "timeout"
   | "invalid_url"
   | "not_supported"
@@ -1828,7 +1829,19 @@ export interface SelfHostedStreamCheck {
     error: SelfHostedCheckError | null;
   };
   stream: { ok: boolean; ms: number | null; error: SelfHostedCheckError | null };
+  // voice-stt v2's live stream, asked when its switch is on.
+  live?: {
+    ok: boolean;
+    ms: number | null;
+    error: SelfHostedCheckError | null;
+    version: string | null;
+  };
 }
+
+// A voice-stt v2 live stream event for the dictation HUD.
+export type DictationLiveEvent =
+  | { kind: "partial"; text: string; stable: string; unstable: string; seq: number | null }
+  | { kind: "vad"; speaking: boolean; prob: number | null };
 
 declare global {
   interface Window {
@@ -4319,7 +4332,11 @@ declare global {
       >;
       dictationRealtimeStop?: (captureId?: string) => Promise<{ success: boolean; text: string }>;
       getSelfHostedStreamStatus?: () => Promise<SelfHostedStreamStatus | null>;
-      checkSelfHostedStreaming?: (baseUrl: string) => Promise<SelfHostedStreamCheck>;
+      checkSelfHostedStreaming?: (
+        baseUrl: string,
+        options?: { live?: boolean }
+      ) => Promise<SelfHostedStreamCheck>;
+      onDictationRealtimeLive?: (callback: (event: DictationLiveEvent) => void) => () => void;
       onDictationRealtimePartial?: (callback: (text: string) => void) => () => void;
       onDictationRealtimeFinal?: (callback: (text: string) => void) => () => void;
       onDictationRealtimeLanguage?: (

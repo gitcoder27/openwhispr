@@ -40,7 +40,10 @@ export default function SelfHostedPanel({
   const { t } = useTranslation();
   // A streaming server is asked with its key by Test connection; the model check is
   // key-less and checks a field streaming doesn't use.
-  const streamingOn = useSettingsStore((s) => streamingControls && s.remoteTranscriptionStreaming);
+  const streamingOn = useSettingsStore(
+    (s) =>
+      streamingControls && (s.remoteTranscriptionStreaming || s.remoteTranscriptionLiveStreaming)
+  );
   const urlHold = useFocusHold();
   const editing = useFocusHold();
   const visible = usePanelVisible();

@@ -8,7 +8,9 @@ import { getEffectiveDictionaryWords } from "../utils/snippets.ts";
 import { resolveSarvamMode, sarvamKeyterms } from "../utils/sarvam.js";
 import { getProviderLanguageHint } from "../utils/languageSupport.ts";
 import {
+  VOICE_STT_V2_PROTOCOL,
   isOrukeetStreaming,
+  isSelfHostedLiveStreaming,
   isSelfHostedStreaming,
   isSelfHostedTranscription,
 } from "./selfHostedTranscription.js";
@@ -285,11 +287,19 @@ export function buildStreamingSessionOptions({
     options.model = ORUKEET_MODEL;
     // The Self-hosted switch always means the user's own server, never a
     // managed Cloud session, whatever cloud mode was left saved.
-    if (isSelfHostedStreaming(settings)) options.mode = "byok";
+    const live = isSelfHostedLiveStreaming(settings);
+    if (isSelfHostedStreaming(settings) || live) options.mode = "byok";
     if (options.mode !== "byok" && pipelineOptions) options.pipelineOptions = pipelineOptions;
     if (options.mode === "byok") {
       options.baseUrl = settings.remoteTranscriptionUrl || settings.cloudTranscriptionBaseUrl;
       options.transcriptionMode = isSelfHostedTranscription(settings) ? "self-hosted" : undefined;
+    }
+    if (live) {
+      // voice-stt v2 first. A server without it takes the v1 stream when that
+      // switch is on too (it needs the key), otherwise the upload.
+      options.liveProtocol = VOICE_STT_V2_PROTOCOL;
+      options.legacyStreaming =
+        isSelfHostedStreaming(settings) && Boolean(settings.customTranscriptionApiKey?.trim?.());
     }
   }
   return options;

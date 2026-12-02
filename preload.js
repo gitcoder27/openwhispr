@@ -1157,8 +1157,14 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("dictation-realtime-finalize", captureId),
   dictationRealtimeStop: (captureId) => ipcRenderer.invoke("dictation-realtime-stop", captureId),
   getSelfHostedStreamStatus: () => ipcRenderer.invoke("get-self-hosted-stream-status"),
-  checkSelfHostedStreaming: (baseUrl) =>
-    ipcRenderer.invoke("check-self-hosted-streaming", { baseUrl }),
+  checkSelfHostedStreaming: (baseUrl, options = {}) =>
+    ipcRenderer.invoke("check-self-hosted-streaming", { baseUrl, live: Boolean(options.live) }),
+  // voice-stt v2 live stream: partials ({ kind: "partial", text, stable,
+  // unstable, seq }) and VAD ({ kind: "vad", speaking, prob }) for the HUD.
+  onDictationRealtimeLive: registerListener(
+    "dictation-realtime-live",
+    (callback) => (_event, data) => callback(data)
+  ),
   onDictationRealtimePartial: registerListener(
     "dictation-realtime-partial",
     (callback) => (_event, data) => callback(data)

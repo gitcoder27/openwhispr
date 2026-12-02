@@ -8,7 +8,13 @@ const { isLocalModelPolicyRefusal } = require("./localModelPolicyGate");
 const { OrukeetStreaming, MANAGED_STREAM_OPTIONS, streamingUrl } = require("./orukeetStreaming");
 const { createSelfHostedMeetingSession } = require("./selfHostedMeetingSession");
 const { connectManagedOrukeet } = require("./orukeetCloudSession");
-const { checkSelfHostedStreaming } = require("./selfHostedStreamCheck");
+const { checkSelfHostedStreaming, modelsUrl } = require("./selfHostedStreamCheck");
+const {
+  VoiceSttStreaming,
+  VOICE_STT_V2_PROTOCOL,
+  LIVE_STREAM_CODES,
+} = require("./voiceSttStreaming");
+const { createLiveStreamSupport, settleRefusedLiveStream } = require("./voiceSttLiveSupport");
 const {
   ipcMain,
   app,
@@ -269,11 +275,7 @@ const {
   partitionOverlappingPendingMicFinals,
 } = require("./meetingMicHoldback");
 const { fragmentFilterLanguages, isWrongScriptFragment } = require("./meetingFragmentFilter");
-const {
-  bufferDurationMs,
-  localBufferEntry,
-  describeLocalChunk,
-} = require("./meetingLocalChunk");
+const { bufferDurationMs, localBufferEntry, describeLocalChunk } = require("./meetingLocalChunk");
 const {
   computeChunkStats,
   resolveMicChunkAction,
@@ -12769,6 +12771,25 @@ class IPCHandlers {
         event.sender.once?.("destroyed", ownerGone);
         streaming.onClose = () => event.sender.removeListener?.("destroyed", ownerGone);
       }
+      if (streaming instanceof VoiceSttStreaming) {
+        // voice-stt v2's partials and VAD drive the live HUD only. They never
+        // travel as dictation-realtime-partial, whose text a failed final
+        // would otherwise paste.
+        streaming.onLivePartial = ({ text, stable, unstable, seq }) => {
+          if (canNotify())
+            event.sender.send("dictation-realtime-live", {
+              kind: "partial",
+              text,
+              stable,
+              unstable,
+              seq,
+            });
+        };
+        streaming.onVad = ({ speaking, prob }) => {
+          if (canNotify())
+            event.sender.send("dictation-realtime-live", { kind: "vad", speaking, prob });
+        };
+      }
       streaming.onPartialTranscript = (text) => {
         if (!canNotify()) return;
         event.sender.send("dictation-realtime-partial", text);
@@ -12811,6 +12832,29 @@ class IPCHandlers {
         ...(Number.isFinite(finalMs) ? { finalMs } : {}),
         ...(error ? { error: String(error.message || error).slice(0, 200) } : {}),
       };
+    };
+
+    // Self-hosted servers found to have no voice-stt v2 live stream, so later
+    // dictations skip the handshake. Settings' connection test resets it.
+    const liveStreamSupport = createLiveStreamSupport();
+    const settleLiveStreamFailure = async (err, { options, apiKey, headers }) => {
+      if (err?.code === LIVE_STREAM_CODES.REFUSED) {
+        try {
+          err.code = await settleRefusedLiveStream({
+            modelsUrl: modelsUrl(options.baseUrl),
+            apiKey,
+            headers,
+          });
+        } catch {
+          // Left as refused.
+        }
+      }
+      if (err?.code === LIVE_STREAM_CODES.UNSUPPORTED) {
+        liveStreamSupport.markUnsupported(options.baseUrl, credentialGeneration);
+        debugLogger.info("Self-hosted server has no voice-stt v2 live stream; falling back", {
+          legacyStreaming: Boolean(options.legacyStreaming),
+        });
+      }
     };
 
     // A managed Orukeet start owns the connection until its stop. Warmups are for
@@ -12875,6 +12919,8 @@ class IPCHandlers {
         model,
         options.baseUrl,
         provider === "orukeet" ? options.transcriptionMode : null,
+        provider === "orukeet" ? (options.liveProtocol ?? null) : null,
+        provider === "orukeet" ? Boolean(options.legacyStreaming) : null,
         options.pipelineOptions,
         readsSavedKey ? credentialGeneration : null,
         provider === "openai-realtime"
@@ -12924,9 +12970,34 @@ class IPCHandlers {
         // default lives here, at the boundary, so the token allowlist stays
         // fail-closed for genuinely unknown providers (#1624).
         const provider = options.provider ?? "openai-realtime";
+        // voice-stt v2 on the user's own server. One remembered to have no live
+        // stream goes straight to the v1 stream when that switch is on too, or
+        // fails the start so the renderer uploads the kept capture.
+        const liveRequested =
+          provider === "orukeet" &&
+          !isCloud &&
+          options.transcriptionMode === "self-hosted" &&
+          options.liveProtocol === VOICE_STT_V2_PROTOCOL;
+        let useLive = liveRequested;
+        if (
+          liveRequested &&
+          liveStreamSupport.isUnsupported(options.baseUrl, credentialGeneration)
+        ) {
+          if (!options.legacyStreaming) {
+            throw Object.assign(
+              new Error("The self-hosted server has no voice-stt v2 live stream"),
+              {
+                code: LIVE_STREAM_CODES.UNSUPPORTED,
+              }
+            );
+          }
+          useLive = false;
+        }
         const streaming =
           provider === "orukeet"
-            ? new OrukeetStreaming(isCloud ? MANAGED_STREAM_OPTIONS : {})
+            ? useLive
+              ? new VoiceSttStreaming()
+              : new OrukeetStreaming(isCloud ? MANAGED_STREAM_OPTIONS : {})
             : provider === "sarvam"
               ? new SarvamRealtimeStreaming()
               : new OpenAIRealtimeStreaming();
@@ -12966,16 +13037,20 @@ class IPCHandlers {
               });
             } else {
               streaming.selfHosted = options.transcriptionMode === "self-hosted";
+              const apiKey = this.environmentManager.getCustomTranscriptionKey();
+              const headers =
+                options.transcriptionMode === "self-hosted"
+                  ? selfHostedRequest("dictation").headers
+                  : {};
               try {
                 await streaming.connect({
-                  apiKey: this.environmentManager.getCustomTranscriptionKey(),
-                  headers:
-                    options.transcriptionMode === "self-hosted"
-                      ? selfHostedRequest("dictation").headers
-                      : {},
+                  apiKey,
+                  headers,
                   baseUrl: options.baseUrl,
+                  ...(useLive ? { keyterms: options.keyterms } : {}),
                 });
               } catch (err) {
+                if (useLive) await settleLiveStreamFailure(err, { options, apiKey, headers });
                 if (streaming.selfHosted) {
                   recordSelfHostedStream({ outcome: "connect_failed", error: err });
                 }
@@ -14120,13 +14195,20 @@ class IPCHandlers {
 
     ipcMain.handle("get-self-hosted-stream-status", () => selfHostedStreamStatus);
 
-    ipcMain.handle("check-self-hosted-streaming", async (_event, { baseUrl } = {}) =>
-      checkSelfHostedStreaming({
+    ipcMain.handle("check-self-hosted-streaming", async (_event, { baseUrl, live } = {}) => {
+      // A test after a server upgrade must not keep the old answer.
+      liveStreamSupport.forget(baseUrl);
+      const result = await checkSelfHostedStreaming({
         baseUrl,
         apiKey: this.environmentManager.getCustomTranscriptionKey(),
         headers: selfHostedRequest("dictation").headers,
-      })
-    );
+        live: Boolean(live),
+      });
+      if (result.live?.error === "not_supported") {
+        liveStreamSupport.markUnsupported(baseUrl, credentialGeneration);
+      }
+      return result;
+    });
 
     ipcMain.handle("dictation-realtime-stop", async (event, captureId) => {
       if (!ownsDictation(event, captureId)) return { success: true, text: "" };

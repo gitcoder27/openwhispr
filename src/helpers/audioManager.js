@@ -136,6 +136,7 @@ import { supportsWhisperSegments } from "./uploadTimestamps";
 import { dropNoSpeechSegments } from "./noSpeechSegments";
 import {
   isOrukeetStreaming,
+  isSelfHostedLiveStreaming,
   isSelfHostedStreaming,
   isSelfHostedTranscription,
   resolveSelfHostedTranscriptionModel,
@@ -5821,6 +5822,8 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
     // setups; an error resolution must fail closed on the batch path too.
     if (getManagedTranscriptionResolution()) return false;
 
+    // voice-stt v2 needs a key only when the server has one.
+    if (isSelfHostedLiveStreaming(s)) return true;
     if (isOrukeetStreaming(s)) return Boolean(s.customTranscriptionApiKey);
 
     // Self-hosted transcription is batch HTTP to the user's server, never cloud realtime WS.
@@ -7795,7 +7798,9 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         ...(batchWarning ? { warning: batchWarning } : {}),
         // A self-hosted stream that produced no text was uploaded instead;
         // the user chose streaming, so that is said rather than hidden.
-        ...(usedBatchFallback && isOrukeetStream && isSelfHostedStreaming(stSettings)
+        ...(usedBatchFallback &&
+        isOrukeetStream &&
+        (isSelfHostedStreaming(stSettings) || isSelfHostedLiveStreaming(stSettings))
           ? { selfHostedStreamFallback: true }
           : {}),
       });

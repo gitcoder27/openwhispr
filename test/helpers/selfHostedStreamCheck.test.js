@@ -90,3 +90,82 @@ test("stream errors map to the codes the panel words", () => {
     "unreachable"
   );
 });
+
+const liveStreaming =
+  (connect, version = "2.0.0") =>
+  () => {
+    const adapter = {
+      serverVersion: null,
+      connect: async (options) => {
+        await connect(options);
+        adapter.serverVersion = version;
+      },
+      disconnect: async () => ({}),
+    };
+    return adapter;
+  };
+const coded = (code, message = code) => Object.assign(new Error(message), { code });
+
+test("the live check is asked only when the live switch is on", async () => {
+  const result = await checkSelfHostedStreaming({
+    baseUrl: "https://stt.example.com",
+    apiKey: "k",
+    fetchImpl: okFetch,
+    createStreaming: fakeStreaming(async () => {}),
+    createLiveStreaming: () => assert.fail("not asked"),
+  });
+  assert.equal("live" in result, false);
+});
+
+test("a v2 server passes the live check with its version, keyless too", async () => {
+  let sent = null;
+  const result = await checkSelfHostedStreaming({
+    baseUrl: "https://stt.example.com",
+    apiKey: "",
+    live: true,
+    fetchImpl: okFetch,
+    createStreaming: fakeStreaming(async () => {}),
+    createLiveStreaming: liveStreaming(async (options) => {
+      sent = options;
+    }),
+  });
+  assert.equal(result.live.ok, true);
+  assert.equal(result.live.version, "2.0.0");
+  assert.equal(sent.apiKey, "");
+  assert.equal(result.stream.error, "key_missing", "the v1 stream still needs its key");
+});
+
+test("a server without the live stream reads as not supported, a 403 settled by HTTP", async () => {
+  const run = (error, fetchImpl = okFetch) =>
+    checkSelfHostedStreaming({
+      baseUrl: "https://stt.example.com",
+      apiKey: "k",
+      live: true,
+      fetchImpl,
+      createStreaming: fakeStreaming(async () => {}),
+      createLiveStreaming: liveStreaming(async () => {
+        throw error;
+      }),
+    }).then((result) => result.live.error);
+
+  assert.equal(await run(coded("LIVE_STREAM_UNSUPPORTED")), "not_supported");
+  assert.equal(await run(coded("LIVE_STREAM_REFUSED")), "not_supported");
+  assert.equal(
+    await run(coded("LIVE_STREAM_REFUSED"), async () => ({ ok: false, status: 401 })),
+    "unauthorized"
+  );
+  assert.equal(await run(coded("LIVE_STREAM_UNAUTHORIZED")), "unauthorized");
+  assert.equal(await run(coded("LIVE_STREAM_NOT_READY")), "not_ready");
+  assert.equal(await run(new Error("voice-stt live stream connection timed out")), "timeout");
+  assert.equal(await run(new Error("connect ECONNREFUSED")), "unreachable");
+});
+
+test("an invalid address fails the live check too", async () => {
+  const result = await checkSelfHostedStreaming({
+    baseUrl: "http://192.168.1.10:8770",
+    apiKey: "k",
+    live: true,
+  });
+  assert.equal(result.live.ok, false);
+  assert.equal(result.live.error, "invalid_url");
+});

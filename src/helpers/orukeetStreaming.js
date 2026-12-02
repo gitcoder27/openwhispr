@@ -284,7 +284,7 @@ class OrukeetStreaming {
       if (message.code === "capacity" && this.finalResolve && this.retryCapacity) {
         clearTimeout(this.retryTimer);
         this.retryTimer = setTimeout(() => {
-          if (this.finalResolve) this.sendControl({ type: "commit" });
+          if (this.finalResolve) this.sendControl(this.commitMessage());
         }, capacityRetryDelay(message.retry_after_ms));
       } else {
         this.fail(new Error(message.message || `Orukeet transcription failed: ${message.code}`));
@@ -385,7 +385,7 @@ class OrukeetStreaming {
       // The commit queues behind audio still uploading, so the scaled deadline
       // starts once it is written; the cap bounds a slow upload.
       this.finalCapTimer = setTimeout(timedOut, MAX_FINAL_WAIT_MS);
-      this.sendControl({ type: "commit" }, (error) => {
+      this.sendControl(this.commitMessage(), (error) => {
         if (error || !this.finalResolve) return;
         this.finalTimer = setTimeout(
           timedOut,
@@ -401,6 +401,11 @@ class OrukeetStreaming {
       });
     });
     return this.finalPromise;
+  }
+
+  // The control that ends the recording and asks for its final.
+  commitMessage() {
+    return { type: "commit" };
   }
 
   settleFinal() {
@@ -487,6 +492,8 @@ class OrukeetStreaming {
 module.exports = {
   OrukeetStreaming,
   streamingUrl,
+  BYTES_PER_SECOND,
+  MAX_PENDING_BYTES,
   MANAGED_STREAM_OPTIONS,
   MAX_FINAL_WAIT_MS,
   PIPELINE_CLEANUP_BUDGET_MS,

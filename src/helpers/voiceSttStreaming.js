@@ -268,9 +268,19 @@ class VoiceSttStreaming extends OrukeetStreaming {
   }
 
   handleFinal(message) {
-    // A duplicate or unsolicited final must never result in a second paste.
-    if (this.result || !this.finalResolve) return;
+    // A duplicate final must never result in a second paste.
+    if (this.result) return;
     if (typeof message.text !== "string") throw new Error("Unexpected voice-stt final transcript");
+    if (!this.finalResolve) {
+      // The server ended an utterance on its own (an endpoint, or its length
+      // cap). The final at stop would then hold only what came after, pasted
+      // as if it were everything, so the recording uploads instead. An empty
+      // one lost nothing.
+      if (!message.text.trim()) return;
+      throw Object.assign(new Error("voice-stt ended the utterance before the recording stopped"), {
+        code: LIVE_STREAM_CODES.FAILED,
+      });
+    }
     if (Number.isInteger(message.seq)) this.lastPartialSeq = message.seq;
     this.result = {
       text: message.text,

@@ -287,10 +287,28 @@ test("a server error after stop rejects the final instead of pasting a partial",
   assert.equal(adapter.result, null);
 });
 
-test("a final the client never asked for is ignored", async (t) => {
+test("a final the server sends on its own fails the stream, so the recording uploads", async (t) => {
   const server = await v2Server(t, {
     onMessage: (socket, event) => {
-      if (Buffer.isBuffer(event)) socket.server.final("Unsolicited.");
+      if (Buffer.isBuffer(event)) socket.server.final("The first half.");
+      if (event.type === "stop") socket.server.final("The second half.");
+    },
+  });
+  const adapter = server.create();
+  const errors = [];
+  adapter.onError = (error) => errors.push(error);
+  await adapter.connect({ baseUrl: server.baseUrl });
+  adapter.sendAudio(pcm(1));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  await assert.rejects(adapter.finalize(), { code: LIVE_STREAM_CODES.FAILED });
+  assert.equal(adapter.result, null, "only the second half is never pasted as the whole");
+  assert.equal(errors.length, 1);
+});
+
+test("an empty final the server sends on its own is ignored", async (t) => {
+  const server = await v2Server(t, {
+    onMessage: (socket, event) => {
+      if (Buffer.isBuffer(event)) socket.server.final("");
       if (event.type === "stop") socket.server.final("Asked for.");
     },
   });

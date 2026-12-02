@@ -639,6 +639,10 @@ const STREAMING_PROVIDERS = {
     ...makeDictationRealtimeProvider("orukeet"),
     finalizeAcknowledged: true,
     finalize: () => window.electronAPI.dictationRealtimeFinalize(),
+    // A self-hosted voice-stt v2 stream's partials (stable and unstable text)
+    // and VAD events. They feed only the live HUD, never streamingPartialText,
+    // so a stream whose final fails can't paste a guess.
+    onLive: (cb) => window.electronAPI.onDictationRealtimeLive?.(cb) ?? (() => {}),
   },
   gemini: {
     // The final transcript lands ~500ms after audioStreamEnd (which finalize
@@ -1243,6 +1247,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
     onPartialTranscript,
     onStreamingCommit,
     onTranslationFallback,
+    onLiveTranscript = undefined,
   }) {
     this.onStateChange = onStateChange;
     this.onError = onError;
@@ -1251,6 +1256,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
     this.onPartialTranscript = onPartialTranscript;
     this.onStreamingCommit = onStreamingCommit;
     this.onTranslationFallback = onTranslationFallback;
+    this.onLiveTranscript = onLiveTranscript;
   }
 
   // Fail-open: translation degraded/failed but raw text is still pasted. Surface why.
@@ -6454,6 +6460,12 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         this.onPartialTranscript?.(text);
       });
 
+      const liveCleanup =
+        provider.onLive?.((event) => {
+          if (!ownsSession()) return;
+          this.onLiveTranscript?.(event);
+        }) ?? (() => {});
+
       const finalCleanup = provider.onFinal((text) => {
         if (!ownsSession()) return;
         // text = accumulated final text from streaming provider.
@@ -6513,7 +6525,13 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         }
       });
 
-      this.streamingCleanupFns = [partialCleanup, finalCleanup, errorCleanup, sessionEndCleanup];
+      this.streamingCleanupFns = [
+        partialCleanup,
+        liveCleanup,
+        finalCleanup,
+        errorCleanup,
+        sessionEndCleanup,
+      ];
       if (startWasCancelled()) {
         // Cancelled while the mic was opening: never flip to recording.
         await this.cleanupStreaming();
@@ -8061,6 +8079,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
     this.onTranscriptionComplete = null;
     this.onPartialTranscript = null;
     this.onStreamingCommit = null;
+    this.onLiveTranscript = null;
     if (this._onApiKeyChanged) {
       window.removeEventListener("api-key-changed", this._onApiKeyChanged);
     }

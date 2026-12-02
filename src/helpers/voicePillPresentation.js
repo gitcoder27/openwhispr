@@ -1,6 +1,6 @@
-import { LIVE_TRANSCRIPT_SURFACE_LIMITS } from "./voiceSurfaceGeometry.mjs";
+import { LIVE_GHOST_HUD_LIMITS, LIVE_TRANSCRIPT_SURFACE_LIMITS } from "./voiceSurfaceGeometry.mjs";
 
-export { LIVE_TRANSCRIPT_SURFACE_LIMITS };
+export { LIVE_GHOST_HUD_LIMITS, LIVE_TRANSCRIPT_SURFACE_LIMITS };
 
 // The pill's two rendered footprints (px). This is a real cross-process
 // contract: WINDOW_SIZES.RECORDING in src/helpers/windowConfig.js sizes the

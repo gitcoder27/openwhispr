@@ -32,6 +32,7 @@ import { usePolicyStore } from "../stores/policyStore";
 import { getOnboardingDemoKind } from "../utils/onboardingDemo";
 import {
   buildLiveTranscriptionPreview,
+  shouldDisplayDictationPreview,
   shouldShowByokStreamingPreview,
 } from "../utils/transcriptionPreview";
 import { canStartDictation } from "../utils/dictationReadiness";
@@ -853,6 +854,19 @@ export const useAudioRecording = (toast, options = {}) => {
               logger.warn("Failed to update transcription preview", { error: error?.message })
             );
         }
+      },
+      onLiveTranscript: (event) => {
+        // A self-hosted voice-stt v2 stream's partials and VAD. The live
+        // streaming switch is the opt-in, so the ghost HUD shows whenever it
+        // streams, except for recordings the assistant answers elsewhere.
+        if (!shouldDisplayDictationPreview(true, !!audioManagerRef.current?.voiceAgentRequested)) {
+          return;
+        }
+        window.electronAPI
+          ?.updateDictationLivePreview?.(event)
+          ?.catch?.((error) =>
+            logger.warn("Failed to update live transcription HUD", { error: error?.message })
+          );
       },
       onTranscriptionComplete: async (result) => {
         if (result.success) {

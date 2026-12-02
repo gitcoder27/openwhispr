@@ -12459,6 +12459,23 @@ class IPCHandlers {
     // never overwrite the final result or reopen a dismissed window.
     let dictationPreviewOperation = Promise.resolve();
 
+    const LIVE_PREVIEW_MAX_CHARS = 4000;
+    const livePreviewString = (value) =>
+      typeof value === "string" ? value.slice(-LIVE_PREVIEW_MAX_CHARS) : "";
+    const sanitizeDictationLivePreview = (payload) => {
+      if (!payload || typeof payload !== "object") return null;
+      if (payload.kind === "vad") return { kind: "vad", speaking: payload.speaking === true };
+      if (payload.kind !== "partial") return null;
+      const live = {
+        kind: "partial",
+        text: livePreviewString(payload.text),
+        stable: livePreviewString(payload.stable),
+        unstable: livePreviewString(payload.unstable),
+        seq: Number.isSafeInteger(payload.seq) ? payload.seq : undefined,
+      };
+      return live.text.trim() || live.stable.trim() || live.unstable.trim() ? live : null;
+    };
+
     const queueDictationPreviewOperation = (operation) => {
       const result = dictationPreviewOperation.catch(() => {}).then(operation);
       dictationPreviewOperation = result.then(
@@ -14348,6 +14365,27 @@ class IPCHandlers {
           dictationPreviewDisplay = true;
         }
         await this.windowManager.showTranscriptionPreview(text);
+        return { success: true };
+      })
+    );
+
+    // A self-hosted voice-stt v2 stream's partials and VAD events for the
+    // pill's ghost-text HUD. Queued with completion and dismissal, so a late
+    // partial never covers the final text or reopens a dismissed HUD.
+    ipcMain.handle("update-dictation-live-preview", (_event, payload) =>
+      queueDictationPreviewOperation(async () => {
+        const live = sanitizeDictationLivePreview(payload);
+        if (!live) return { success: true };
+        if (live.kind === "vad") {
+          if (dictationPreviewSessionActive) this.windowManager.sendLiveTranscriptionPreview(live);
+          return { success: true };
+        }
+        if (!dictationPreviewSessionActive) {
+          resetDictationPreviewState();
+          dictationPreviewSessionActive = true;
+          dictationPreviewDisplay = true;
+        }
+        await this.windowManager.showLiveTranscriptionPreview(live);
         return { success: true };
       })
     );

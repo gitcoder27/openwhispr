@@ -1526,6 +1526,24 @@ class WindowManager {
     }
   }
 
+  // The ghost-text HUD of a self-hosted voice-stt v2 stream. Shown inactive,
+  // like every preview, so it never takes focus from the app being dictated into.
+  async showLiveTranscriptionPreview(payload) {
+    if (this._onboardingActive) return;
+    if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
+    this.mainWindow.webContents.send("preview-live", payload);
+    if (!this.mainWindow.isVisible()) {
+      this.mainWindow.showInactive();
+      this.enforceMainWindowOnTop();
+    }
+  }
+
+  sendLiveTranscriptionPreview(payload) {
+    if (this._onboardingActive) return;
+    if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
+    this.mainWindow.webContents.send("preview-live", payload);
+  }
+
   appendTranscriptionPreview(text) {
     if (this._onboardingActive) return;
     if (!this.mainWindow || this.mainWindow.isDestroyed()) return;

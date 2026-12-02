@@ -259,13 +259,22 @@ export default function App() {
     liveTranscriptOpenRef: liveTranscript.openRef,
   });
 
+  // The ghost HUD has no controls, so it leaves the window click-through: the
+  // app being dictated into keeps the mouse as well as the keyboard.
+  const liveTranscriptTakesPointer = liveTranscript.mounted && !liveTranscript.ghost;
   useEffect(() => {
-    if (isCommandMenuOpen || toastCount > 0 || liveTranscript.mounted) {
+    if (isCommandMenuOpen || toastCount > 0 || liveTranscriptTakesPointer) {
       setWindowInteractivity(true);
     } else if (!isHovered) {
       setWindowInteractivity(false);
     }
-  }, [isCommandMenuOpen, isHovered, toastCount, liveTranscript.mounted, setWindowInteractivity]);
+  }, [
+    isCommandMenuOpen,
+    isHovered,
+    toastCount,
+    liveTranscriptTakesPointer,
+    setWindowInteractivity,
+  ]);
 
   useEffect(() => {
     if (isRecording && dictationErrorActionCount > 0) {
@@ -655,6 +664,7 @@ export default function App() {
         horizontalDirection={voiceHorizontalDirection}
         label={t("transcriptionPreview.label")}
         measurementRevision={liveTranscript.measurementText}
+        ghost={liveTranscript.ghost}
         onPreferredHeightChange={liveTranscript.requestHeight}
       >
         <LiveTranscriptPanel
@@ -666,6 +676,9 @@ export default function App() {
           contentVisible={liveTranscript.mounted && liveTranscriptEntrance.contentVisible}
           onCollapse={() => liveTranscript.close({ suppress: true })}
           onHoldChange={liveTranscript.holdFinal}
+          ghost={liveTranscript.ghost}
+          stableText={liveTranscript.hud.stable}
+          speaking={liveTranscript.hud.speaking}
         />
       </VoiceModePanelCore>
     </div>

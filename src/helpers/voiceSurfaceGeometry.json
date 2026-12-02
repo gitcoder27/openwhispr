@@ -10,5 +10,8 @@
   "LIVE_TRANSCRIPT_SURFACE_LIMITS": {
     "minHeight": 152,
     "maxHeight": 538
+  },
+  "LIVE_GHOST_HUD_LIMITS": {
+    "maxHeight": 176
   }
 }

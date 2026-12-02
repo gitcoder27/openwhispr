@@ -1840,8 +1840,8 @@ export interface SelfHostedStreamCheck {
 
 // A voice-stt v2 live stream event for the dictation HUD.
 export type DictationLiveEvent =
-  | { kind: "partial"; text: string; stable: string; unstable: string; seq: number | null }
-  | { kind: "vad"; speaking: boolean; prob: number | null };
+  | { kind: "partial"; text: string; stable: string; unstable: string; seq?: number | null }
+  | { kind: "vad"; speaking: boolean; prob?: number | null };
 
 declare global {
   interface Window {
@@ -4489,6 +4489,7 @@ declare global {
       onPreviewHold?: (callback: (payload: { showCleanup: boolean }) => void) => () => void;
       onPreviewResult?: (callback: (payload: { text: string }) => void) => () => void;
       onPreviewHide?: (callback: () => void) => () => void;
+      onPreviewLive?: (callback: (event: DictationLiveEvent) => void) => () => void;
       startDictationPreview?: (opts: {
         provider: string;
         model: string;
@@ -4504,6 +4505,7 @@ declare global {
       }>;
       dismissDictationPreview?: () => Promise<{ success: boolean }>;
       updateDictationPreview?: (text: string) => Promise<{ success: boolean }>;
+      updateDictationLivePreview?: (event: DictationLiveEvent) => Promise<{ success: boolean }>;
       completeDictationPreview?: (payload: { text?: string }) => Promise<{ success: boolean }>;
       hideDictationPreview?: () => Promise<{ success: boolean }>;
       sendDictationPreviewAudio?: (data: ArrayBuffer) => void;

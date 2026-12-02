@@ -102,6 +102,7 @@ const server = {
   upgrades: [],
   modelsRequests: 0,
 };
+const previewCalls = [];
 let httpServer;
 let target;
 let baseUrl;
@@ -206,6 +207,15 @@ test.before(async () => {
       getCustomTranscriptionKey: () => "test-key",
       getSelfHostedSttHeaders: () => JSON.stringify({ dictation: [], upload: [] }),
     },
+    windowManager: new Proxy(
+      {
+        showLiveTranscriptionPreview: async (payload) => previewCalls.push(["show", payload]),
+        sendLiveTranscriptionPreview: (payload) => previewCalls.push(["send", payload]),
+        completeTranscriptionPreview: (text) => previewCalls.push(["complete", text]),
+        hideTranscriptionPreview: () => previewCalls.push(["hide"]),
+      },
+      { get: (value, property) => (property in value ? value[property] : anything()) }
+    ),
   };
   target = new Proxy(fake, {
     get: (value, property) => (property in value ? value[property] : anything()),
@@ -350,4 +360,50 @@ test("a warm live connection is reused by the start it was opened for", async ()
   assert.equal(start.success, true);
   assert.equal(target._dictationStreaming, warm);
   assert.deepEqual(server.upgrades, ["/ws/stream"]);
+});
+
+test("the ghost HUD's events reach the pill in order, sanitized, and never after its final", async () => {
+  await handlers.get("hide-dictation-preview")();
+  previewCalls.length = 0;
+  const update = handlers.get("update-dictation-live-preview");
+
+  await update(event, { kind: "vad", speaking: true, prob: 0.9 });
+  assert.deepEqual(previewCalls, [], "VAD before any words doesn't open the HUD");
+
+  await update(event, {
+    kind: "partial",
+    text: "hi there",
+    stable: "hi",
+    unstable: "there",
+    seq: 1,
+  });
+  await update(event, { kind: "vad", speaking: "yes" });
+  await update(event, { kind: "partial", text: "   ", stable: "", unstable: "", seq: 2 });
+  await update(event, { kind: "nonsense" });
+  await update(event, null);
+  await update(event, {
+    kind: "partial",
+    text: "x".repeat(5000),
+    stable: 7,
+    unstable: "",
+    seq: 1.5,
+  });
+  await handlers.get("complete-dictation-preview")(event, { text: "Hi there." });
+
+  assert.deepEqual(previewCalls.slice(0, 2), [
+    ["show", { kind: "partial", text: "hi there", stable: "hi", unstable: "there", seq: 1 }],
+    ["send", { kind: "vad", speaking: false }],
+  ]);
+  const [kind, long] = previewCalls[2];
+  assert.equal(kind, "show");
+  assert.equal(long.text.length, 4000, "an oversized partial is cut to its newest words");
+  assert.equal(long.stable, "");
+  assert.equal(long.seq, undefined);
+  assert.deepEqual(previewCalls[3], ["complete", "Hi there."]);
+  assert.equal(previewCalls.length, 4);
+
+  await handlers.get("hide-dictation-preview")();
+  previewCalls.length = 0;
+  await update(event, { kind: "vad", speaking: true });
+  assert.deepEqual(previewCalls, [], "a dismissed HUD's VAD doesn't reach the pill");
 });

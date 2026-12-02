@@ -1300,10 +1300,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
     (callback) => (_event, payload) => callback(payload)
   ),
   onPreviewHide: registerListener("preview-hide", (callback) => () => callback()),
+  onPreviewLive: registerListener(
+    "preview-live",
+    (callback) => (_event, payload) => callback(payload)
+  ),
   startDictationPreview: (opts) => ipcRenderer.invoke("start-dictation-preview", opts),
   stopDictationPreview: (opts) => ipcRenderer.invoke("stop-dictation-preview", opts),
   dismissDictationPreview: () => ipcRenderer.invoke("dismiss-dictation-preview"),
   updateDictationPreview: (text) => ipcRenderer.invoke("update-dictation-preview", text),
+  updateDictationLivePreview: (payload) =>
+    ipcRenderer.invoke("update-dictation-live-preview", payload),
   completeDictationPreview: (payload) => ipcRenderer.invoke("complete-dictation-preview", payload),
   hideDictationPreview: () => ipcRenderer.invoke("hide-dictation-preview"),
   sendDictationPreviewAudio: (data) => ipcRenderer.send("dictation-preview-audio", data),

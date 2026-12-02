@@ -1,9 +1,10 @@
-import { useMemo } from "react";
+import { useMemo, type RefObject } from "react";
 import { Check, ChevronDown, Copy } from "../icons";
 import { useTranslation } from "react-i18next";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 import { useStickToBottom } from "../../hooks/useStickToBottom";
 import { splitTranscriptForShimmer } from "../../utils/liveTranscriptPresentation";
+import { ghostPartsFor } from "../../utils/liveGhostText";
 
 export type LiveTranscriptPhase = "listening" | "live" | "cleanup" | "final";
 
@@ -16,6 +17,12 @@ interface LiveTranscriptPanelProps {
   contentVisible: boolean;
   onCollapse: () => void;
   onHoldChange?: (held: boolean) => void;
+  /** A voice-stt v2 stream's ghost-text HUD: compact, click-through, no controls. */
+  ghost?: boolean;
+  /** The words the server won't revise; the rest of `text` is ghosted. */
+  stableText?: string;
+  /** The server's VAD hears speech. */
+  speaking?: boolean;
 }
 
 const COPIED_RESET_MS = 1600;
@@ -29,6 +36,9 @@ export function LiveTranscriptPanel({
   contentVisible,
   onCollapse,
   onHoldChange,
+  ghost = false,
+  stableText = "",
+  speaking = false,
 }: LiveTranscriptPanelProps) {
   const { t } = useTranslation();
   const {
@@ -40,11 +50,32 @@ export function LiveTranscriptPanel({
     handleTouchEnd,
   } = useStickToBottom<HTMLDivElement>(text, { resetToTop: !text });
   const { copied, copy: handleCopy } = useCopyFeedback(text, { resetMs: COPIED_RESET_MS });
-  const shouldShimmer = Boolean(text) && (phase === "live" || phase === "cleanup" || processing);
+  const shouldShimmer =
+    !ghost && Boolean(text) && (phase === "live" || phase === "cleanup" || processing);
   const shimmerParts = useMemo(
     () => (shouldShimmer ? splitTranscriptForShimmer(text) : { settled: text, active: "" }),
     [shouldShimmer, text]
   );
+  const ghostParts = useMemo(
+    () => (ghost ? ghostPartsFor(text, stableText) : { stable: "", unstable: "" }),
+    [ghost, stableText, text]
+  );
+  if (ghost) {
+    return (
+      <LiveGhostHud
+        text={text}
+        measurementText={measurementText}
+        stable={ghostParts.stable}
+        unstable={ghostParts.unstable}
+        speaking={speaking && phase !== "final"}
+        final={phase === "final"}
+        contentVisible={contentVisible}
+        scrollRef={scrollRef}
+        label={t("transcriptionPreview.label")}
+        waiting={t("transcriptionPreview.waitingForInput")}
+      />
+    );
+  }
 
   return (
     <>
@@ -130,6 +161,82 @@ export function LiveTranscriptPanel({
       >
         <p dir="auto" className="whitespace-pre-wrap break-words text-base leading-relaxed">
           {measurementText || t("transcriptionPreview.waitingForInput")}
+        </p>
+      </div>
+    </>
+  );
+}
+
+interface LiveGhostHudProps {
+  text: string;
+  measurementText: string;
+  stable: string;
+  unstable: string;
+  speaking: boolean;
+  final: boolean;
+  contentVisible: boolean;
+  scrollRef: RefObject<HTMLDivElement | null>;
+  label: string;
+  waiting: string;
+}
+
+// The pill's live HUD for a voice-stt v2 stream. Nothing in it takes a click or
+// focus: it reads over whatever the user is dictating into, the latest lines
+// pinned to the bottom, and the footer row keeps the pill's own place.
+function LiveGhostHud({
+  text,
+  measurementText,
+  stable,
+  unstable,
+  speaking,
+  final,
+  contentVisible,
+  scrollRef,
+  label,
+  waiting,
+}: LiveGhostHudProps) {
+  return (
+    <>
+      <main
+        ref={scrollRef}
+        data-panel-scroll-region
+        data-live-ghost
+        className={`pointer-events-none min-h-0 flex-auto overflow-hidden px-5 pb-1 pt-4 transition-[opacity,transform] duration-200 ease-out ${
+          contentVisible ? "translate-y-0 opacity-100" : "translate-y-1 opacity-0"
+        }`}
+        aria-label={label}
+        aria-hidden={!contentVisible}
+        aria-live="polite"
+      >
+        {text ? (
+          <p dir="auto" className="live-ghost-text whitespace-pre-wrap break-words">
+            {stable && <span className="live-ghost-stable">{stable}</span>}
+            {stable && unstable ? " " : null}
+            {unstable && <span className="live-ghost-unstable">{unstable}</span>}
+          </p>
+        ) : (
+          <p className="live-ghost-text live-ghost-unstable">{waiting}</p>
+        )}
+      </main>
+
+      <footer
+        className="pointer-events-none flex h-16 shrink-0 items-center px-5"
+        aria-hidden="true"
+      >
+        <span
+          className="live-ghost-vad"
+          data-speaking={speaking ? "true" : "false"}
+          data-final={final ? "true" : "false"}
+        />
+      </footer>
+
+      <div
+        data-panel-size-source
+        className="pointer-events-none absolute inset-x-5 top-0 invisible pb-1 pt-4"
+        aria-hidden="true"
+      >
+        <p dir="auto" className="live-ghost-text whitespace-pre-wrap break-words">
+          {measurementText || waiting}
         </p>
       </div>
     </>

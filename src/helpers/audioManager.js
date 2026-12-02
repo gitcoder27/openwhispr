@@ -144,6 +144,7 @@ import {
   holdsAudioUntilConnected,
   isSarvamAccountFailure,
   isByokAssemblyAiStream,
+  isSelfHostedStream,
   isTranscriptionPolicyRefusal,
   resolveStreamingFallbackTarget,
   resolveStreamingStartFallback,
@@ -6152,10 +6153,13 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       });
       return { needsFallback: true };
     }
+    const startSettings = getSettings();
+    const startProviderName = this.getActiveStreamingProviderName();
     const fallbackReason = resolveStreamingStartFallback({
-      providerName: this.getActiveStreamingProviderName(),
-      cloudTranscriptionMode: getSettings().cloudTranscriptionMode,
+      providerName: startProviderName,
+      cloudTranscriptionMode: startSettings.cloudTranscriptionMode,
       result: res,
+      selfHosted: isSelfHostedStream({ providerName: startProviderName, settings: startSettings }),
     });
     if (fallbackReason) {
       // The cached config advertised a route the server no longer grants: drop
@@ -6238,7 +6242,12 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       this._activeStreamingSessionId = sessionId;
       providerName = this.getStreamingProviderName();
       this._activeStreamingProviderName = providerName;
-      this._activeStreamingConfig = { ...this.sttConfig };
+      this._activeStreamingConfig = {
+        ...this.sttConfig,
+        // Decided at start: a settings change mid-recording can't move where
+        // this capture's fallback upload goes.
+        selfHostedStream: isSelfHostedStream({ providerName, settings: getSettings() }),
+      };
       const ownsSession = () => this._activeStreamingSessionId === sessionId;
       const cancellationGeneration = this._streamingCancellationGeneration;
       startWasCancelled = () => cancellationGeneration !== this._streamingCancellationGeneration;
@@ -6376,7 +6385,10 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         providerName,
         cloudTranscriptionMode: getSettings().cloudTranscriptionMode,
       });
-      const failsOver = Boolean(this.streamingFallbackRecorder) && holdUntilConnected;
+      // A self-hosted stream fails over too: the same server takes the upload.
+      const failsOver =
+        Boolean(this.streamingFallbackRecorder) &&
+        (holdUntilConnected || Boolean(this._activeStreamingConfig?.selfHostedStream));
       // These routes cue the user before their session exists, and main can drop
       // what reaches a connection it replaces (a warmup for another route, a failed
       // one, a session retry). So the audio waits here until the session has started.
@@ -7262,8 +7274,9 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       );
     }
 
-    if (providerName === "sarvam") {
+    if (providerName === "sarvam" || this._activeStreamingConfig?.selfHostedStream) {
       // A partial or an earlier utterance omits the tail when the socket drops.
+      // The upload of the kept capture is the transcript then, however short.
       finalText = finalAcknowledged ? this.streamingFinalText : "";
       if (!finalAcknowledged) this._streamingFailoverReason ??= "stream_no_final";
     }

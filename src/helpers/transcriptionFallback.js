@@ -1,10 +1,12 @@
+import { isSelfHostedTranscription } from "./selfHostedTranscription.js";
+
 // Where a streaming session's batch fallback goes. "skip" keeps a signed-out
-// cloud user's audio from being diverted to a leftover BYOK provider.
-export function resolveStreamingFallbackTarget({
-  useLocalWhisper,
-  cloudTranscriptionMode,
-  isSignedIn,
-}) {
+// cloud user's audio from being diverted to a leftover BYOK provider. A
+// self-hosted server always gets its own audio back as an upload, whatever
+// cloud mode was left saved.
+export function resolveStreamingFallbackTarget(settings) {
+  const { useLocalWhisper, cloudTranscriptionMode, isSignedIn } = settings;
+  if (!useLocalWhisper && isSelfHostedTranscription(settings)) return "byok";
   const isCloudMode = !useLocalWhisper && cloudTranscriptionMode === "openwhispr";
   if (isCloudMode) return isSignedIn ? "cloud" : "skip";
   return "byok";
@@ -58,11 +60,26 @@ export function holdsAudioUntilConnected({ providerName, cloudTranscriptionMode 
   );
 }
 
+// A stream to the user's own server. Its upload endpoint is on the same server,
+// so a stream that can't start, drops, or never sends its final hands the kept
+// capture to that endpoint instead of losing the recording.
+export function isSelfHostedStream({ providerName, settings }) {
+  return providerName === "orukeet" && isSelfHostedTranscription(settings);
+}
+
 // These routes can transcribe the whole recording over their own batch API
 // when the streaming endpoint is unavailable. Policy and account refusals still apply.
-export function resolveStreamingStartFallback({ providerName, cloudTranscriptionMode, result }) {
+export function resolveStreamingStartFallback({
+  providerName,
+  cloudTranscriptionMode,
+  result,
+  selfHosted = false,
+}) {
   if (USER_ACTIONABLE_START_FAILURES.has(result.code) || isTranscriptionPolicyRefusal(result)) {
     return null;
+  }
+  if (selfHosted && providerName === "orukeet") {
+    return result.code === "LIVE_STREAM_UNSUPPORTED" ? "live_unsupported" : "session_unavailable";
   }
   if (providerName === "sarvam" && cloudTranscriptionMode === "byok") {
     // A missing or refused key, or a spent budget, would fail the batch upload too.

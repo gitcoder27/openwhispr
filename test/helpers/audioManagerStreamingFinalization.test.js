@@ -3096,3 +3096,116 @@ test("batch Cloud translation cleans up in Cloud only when the cleanup scope is 
     });
   }
 });
+
+// A self-hosted server streamed to (legacy or voice-stt v2) has its own upload
+// endpoint, so every stream failure hands the kept capture to it. A cloud
+// mode left saved from before must not pull the audio to OpenWhispr Cloud.
+function useSelfHostedStreamingSettings() {
+  globalThis.__streamingFinalizationSettings = {
+    ...globalThis.__streamingFinalizationSettings,
+    transcriptionMode: "self-hosted",
+    remoteTranscriptionUrl: "https://stt.example.com",
+    remoteTranscriptionStreaming: true,
+    cloudTranscriptionMode: "openwhispr",
+    isSignedIn: true,
+  };
+}
+
+function createSelfHostedManager(AudioManager, provider) {
+  const started = createStartingManager(AudioManager, { providerName: "orukeet", provider });
+  const selfHostedUploads = [];
+  started.manager.processWithOpenAIAPI = async (blob) => {
+    selfHostedUploads.push(await blob.text());
+    return { text: "uploaded transcript" };
+  };
+  return { ...started, selfHostedUploads };
+}
+
+test("a self-hosted stream that can't start keeps its capture and uploads it to the server", async (t) => {
+  const AudioManager = await loadManagerClass(t);
+  useSelfHostedStreamingSettings();
+  installCapture(t);
+  const provider = startingOrukeetProvider({
+    start: async () => ({ success: false, error: "Unexpected server response: 404" }),
+  });
+  const { manager, errors, uploads, selfHostedUploads, completions } = createSelfHostedManager(
+    AudioManager,
+    provider
+  );
+
+  assert.equal(await manager.startStreamingRecording(), true);
+  assert.equal(manager.isRecording, true, "the recording goes on");
+  manager.streamingProcessor.port.onmessage({ data: speechPcm() });
+  assert.deepEqual(provider.sent, [], "a failed-over recording feeds no socket");
+  await manager.stopStreamingRecording();
+
+  assert.deepEqual(uploads, [], "never diverted to OpenWhispr Cloud");
+  assert.deepEqual(selfHostedUploads, ["opening words"]);
+  assert.deepEqual(errors, []);
+  assert.equal(completions.at(-1)?.text, "uploaded transcript");
+});
+
+test("an unsupported live stream fails over with its own reason", async (t) => {
+  const AudioManager = await loadManagerClass(t);
+  useSelfHostedStreamingSettings();
+  installCapture(t);
+  const provider = startingOrukeetProvider({
+    start: async () => ({ success: false, code: "LIVE_STREAM_UNSUPPORTED", error: "no v2" }),
+  });
+  const { manager, selfHostedUploads } = createSelfHostedManager(AudioManager, provider);
+
+  assert.equal(await manager.startStreamingRecording(), true);
+  assert.equal(manager._streamingFailoverReason, "live_unsupported");
+  await manager.stopStreamingRecording();
+  assert.deepEqual(selfHostedUploads, ["opening words"]);
+});
+
+test("a self-hosted stream dropped mid-recording keeps recording and uploads it", async (t) => {
+  const AudioManager = await loadManagerClass(t);
+  useSelfHostedStreamingSettings();
+  installCapture(t);
+  let raise;
+  const provider = startingOrukeetProvider({
+    onError: (listener) => {
+      raise = listener;
+      return () => {};
+    },
+  });
+  const { manager, errors, selfHostedUploads } = createSelfHostedManager(AudioManager, provider);
+
+  assert.equal(await manager.startStreamingRecording(), true);
+  raise("Orukeet connection closed before completion");
+  assert.equal(manager.isStreaming, true, "the recording is not cut off");
+  assert.equal(manager._streamingStopPromise, null);
+  await manager.stopStreamingRecording();
+
+  assert.deepEqual(errors, [], "no Streaming Error for a stream the upload replaces");
+  assert.deepEqual(selfHostedUploads, ["opening words"]);
+});
+
+test("a short self-hosted capture whose final never came is uploaded, never its partial", async (t) => {
+  const AudioManager = await loadManagerClass(t);
+  useSelfHostedStreamingSettings();
+  installCapture(t);
+  let partial;
+  const provider = startingOrukeetProvider({
+    onPartial: (listener) => {
+      partial = listener;
+      return () => {};
+    },
+    finalize: async () => ({ success: false, error: "Orukeet final transcript timed out" }),
+  });
+  const { manager, selfHostedUploads, completions } = createSelfHostedManager(
+    AudioManager,
+    provider
+  );
+
+  assert.equal(await manager.startStreamingRecording(), true);
+  manager.streamingProcessor.port.onmessage({ data: speechPcm() });
+  partial("half a sen");
+  // Well under the 2 s a stream without a final otherwise needs to fall back.
+  await manager.stopStreamingRecording();
+
+  assert.deepEqual(selfHostedUploads, ["opening words"]);
+  assert.equal(completions.at(-1)?.text, "uploaded transcript");
+});

@@ -27,12 +27,14 @@ function drainTimeoutMs(queuedAudioMs) {
 function createSelfHostedMeetingSession({
   baseUrl,
   getApiKey,
+  // () → { headers, redirect }: the server's custom headers (selfHostedSttRequest).
+  getRequestOptions,
   language = null,
   model = null,
   streamingUrl,
   // (source, { pcm16k, chunk }) → { send: boolean, reason?: string }
   gate = () => ({ send: true }),
-  // ({ source, text, startAt, endAt, speechStartAt, durationMs })
+  // ({ source, text, startAt, endAt, speechStartAt, speechEndAt, durationMs })
   onTranscript = () => {},
   onNotice = () => {},
   log = () => {},
@@ -52,6 +54,7 @@ function createSelfHostedMeetingSession({
   const transcriber = createSelfHostedMeetingTranscriber({
     url,
     getApiKey,
+    ...(getRequestOptions ? { getRequestOptions } : {}),
     language,
     model,
     log,
@@ -64,6 +67,7 @@ function createSelfHostedMeetingSession({
         startAt: chunk.startAt,
         endAt: chunk.endAt,
         speechStartAt: chunk.speechStartAt,
+        speechEndAt: chunk.speechEndAt,
         durationMs: chunk.durationMs,
       });
     },
@@ -101,6 +105,7 @@ function createSelfHostedMeetingSession({
       startAt: chunk.startAt,
       endAt: chunk.endAt,
       speechStartAt: chunk.speechStartAt,
+      speechEndAt: chunk.speechEndAt,
       durationMs: chunk.durationMs,
     });
   };
@@ -137,11 +142,27 @@ function createSelfHostedMeetingSession({
     transcriber.abort();
   };
 
+  /**
+   * Capture time of the oldest `source` audio not yet transcribed: queued or
+   * in-flight chunks, then audio the segmenter still holds. Null when none is
+   * pending. Speaker identification keeps its windows back to this point so a
+   * late transcript can still be matched to who said it.
+   */
+  const oldestPendingAt = (source) => {
+    if (!segmenters[source]) return null;
+    const times = [
+      transcriber.oldestQueuedStartAt?.(source),
+      segmenters[source].bufferedStartAt,
+    ].filter(Number.isFinite);
+    return times.length ? Math.min(...times) : null;
+  };
+
   return {
     url,
     pushAudio,
     finish,
     abort,
+    oldestPendingAt,
     get fatal() {
       return transcriber.fatal;
     },

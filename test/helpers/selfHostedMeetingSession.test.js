@@ -38,6 +38,7 @@ async function startMockServer({ key = "k", fail = () => null, delayMs = 20 } = 
       const request = {
         url: req.url,
         auth: req.headers.authorization || null,
+        headers: req.headers,
         language: /name="language"\r\n\r\n([a-z]+)/.exec(body.toString("latin1"))?.[1] ?? null,
         sampleRate: riff >= 0 ? body.readUInt32LE(riff + 24) : null,
         channels: riff >= 0 ? body.readUInt16LE(riff + 22) : null,
@@ -109,7 +110,8 @@ test("a meeting's chunks reach the server one at a time, as 16 kHz WAV, timed by
 
   assert.equal(mock.state.maxInFlight, 1, "never more than one request in flight");
   for (const request of mock.state.requests) {
-    assert.equal(request.url, "/v1/audio/transcriptions");
+    assert.equal(request.url, "/v1/audio/transcriptions?priority=meeting");
+    assert.equal(request.headers["x-stt-priority"], "meeting");
     assert.equal(request.auth, "Bearer k");
     assert.equal(request.language, "de");
     assert.equal(request.sampleRate, 16000);
@@ -237,4 +239,59 @@ test("an address the dictation stream would refuse is refused up front", () => {
       }),
     /HTTPS/
   );
+});
+
+test("chunks carry the server's custom headers, the key winning over a stale one", async (t) => {
+  const mock = await startMockServer();
+  t.after(mock.close);
+  const session = createSelfHostedMeetingSession({
+    baseUrl: mock.baseUrl,
+    getApiKey: () => "k",
+    getRequestOptions: () => ({
+      headers: { "X-Gateway-Token": "gw", authorization: "Bearer stale" },
+      redirect: "error",
+    }),
+    streamingUrl,
+  });
+  const clock = { t: 50_000 };
+  push(session, "system", Buffer.concat([tone(3500), silence(700)]), clock);
+  await session.finish();
+  assert.ok(mock.state.requests.length >= 1);
+  for (const request of mock.state.requests) {
+    assert.equal(request.headers["x-gateway-token"], "gw");
+    assert.equal(request.auth, "Bearer k");
+  }
+});
+
+test("oldestPendingAt covers in-flight chunks and audio still being segmented", async () => {
+  const requests = [];
+  const session = createSelfHostedMeetingSession({
+    baseUrl: "http://127.0.0.1:9",
+    getApiKey: () => "k",
+    streamingUrl,
+    transcriberOptions: {
+      // Never answers, so the first chunk stays in flight.
+      fetchImpl: (url, init) =>
+        new Promise((_resolve, reject) => {
+          requests.push(url);
+          init.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
+    },
+  });
+  assert.equal(session.oldestPendingAt("system"), null);
+
+  const clock = { t: 200_000 };
+  push(session, "system", tone(1500), clock);
+  // Too short to cut: only the segmenter holds it.
+  assert.ok(Math.abs(session.oldestPendingAt("system") - 200_000) < 1);
+  assert.equal(session.oldestPendingAt("mic"), null);
+
+  push(session, "system", Buffer.concat([tone(2500), silence(700), tone(1000)]), clock);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests.length, 1, "the first chunk went out");
+  // The in-flight chunk still starts at the oldest pending audio.
+  assert.ok(Math.abs(session.oldestPendingAt("system") - 200_000) < 1);
+
+  session.abort();
+  assert.equal(session.oldestPendingAt("system"), null);
 });

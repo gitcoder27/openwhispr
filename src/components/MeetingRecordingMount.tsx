@@ -1,4 +1,4 @@
-import { createElement, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useToast } from "./ui/useToast";
 import {
@@ -13,7 +13,12 @@ import {
 import { requestMeetingRecordingAutoEnd } from "../helpers/meetingRecordingSession";
 import logger from "../utils/logger";
 import { usePolicySnapshot } from "../hooks/usePolicy";
-import { isAudioFeatureAllowed } from "../stores/policyRules";
+import {
+  isAudioFeatureDenied,
+  isLocalChoiceRefusal,
+  LOCAL_MODEL_REFUSAL_MESSAGE_KEYS,
+} from "../stores/policyRules";
+import { providerErrorActions } from "../utils/describeProviderError";
 import { requestSignIn } from "../utils/requestSignIn";
 
 const EMA_PREV = 0.5;
@@ -25,11 +30,21 @@ const EMA_NEXT = 0.5;
 // Anything that is not a sentinel reaches the toast unchanged.
 const MEETING_ERROR_KEYS: Record<string, string> = {
   policyRestricted: "notes.meeting.restrictedByOrg",
+  partialTranscript: "notes.upload.partialWarning",
+  sarvamCredentialChanged: "notes.meeting.stoppedSarvamKeyChanged",
+  // Record was pressed on a note that was deleted or can't be read any more.
+  noteUnavailable: "notes.meeting.noteUnavailable",
   // Org-policy refusal codes, from the main process or the server.
   POLICY_MEETING_RECORDING_DISABLED: "notes.meeting.recordingDisabledByOrg",
+  POLICY_EXTERNAL_ATTENDEES: "notes.meeting.externalAttendeesBlocked",
+  POLICY_ATTENDEES_UNVERIFIABLE: "notes.meeting.externalAttendeesUnverifiable",
+  POLICY_EXTERNAL_ATTENDEES_STOPPED: "notes.meeting.externalAttendeesStopped",
   AUDIO_PURPOSE_REQUIRED: "notes.meeting.restrictedByOrg",
   POLICY_UNRESOLVABLE: "common.policyUnresolved",
-  // A running recording stopped because the policy couldn't be checked.
+  POLICY_MODEL_BLOCKED: LOCAL_MODEL_REFUSAL_MESSAGE_KEYS.POLICY_MODEL_BLOCKED,
+  POLICY_LOCAL_MODE_BLOCKED: LOCAL_MODEL_REFUSAL_MESSAGE_KEYS.POLICY_LOCAL_MODE_BLOCKED,
+  POLICY_APP_VERSION_BLOCKED: LOCAL_MODEL_REFUSAL_MESSAGE_KEYS.POLICY_APP_VERSION_BLOCKED,
+  // Main ended a running recording because the policy couldn't be checked.
   policyUnresolvedStop: "notes.meeting.stoppedPolicyUnresolved",
   // The main process ended the recording because it belonged to the previous account.
   accountChanged: "notes.meeting.stoppedAccountChanged",
@@ -62,7 +77,7 @@ export default function MeetingRecordingMount(): null {
   const { t } = useTranslation();
   const { toast, dismiss } = useToast();
   const policy = usePolicySnapshot();
-  const meetingAllowed = isAudioFeatureAllowed(policy, "meeting");
+  const meetingDenied = isAudioFeatureDenied(policy, "meeting");
   const isRecording = useMeetingRecordingStore((s) => s.isRecording);
   const isTranscribing = useMeetingRecordingStore((s) => s.isTranscribing);
   const error = useMeetingRecordingStore((s) => s.error);
@@ -74,8 +89,8 @@ export default function MeetingRecordingMount(): null {
   );
   const micCaptureStatus = useMeetingRecordingStore((s) => s.micCaptureStatus);
   useEffect(() => {
-    if (isRecording && !meetingAllowed) void stopRecordingForPolicy();
-  }, [isRecording, meetingAllowed]);
+    if (isRecording && meetingDenied) void stopRecordingForPolicy();
+  }, [isRecording, meetingDenied]);
   const wasMicUnavailable = useRef(false);
   const wasSystemAudioSilent = useRef(false);
 
@@ -85,13 +100,17 @@ export default function MeetingRecordingMount(): null {
 
   useEffect(() => {
     const unsubscribeStop = window.electronAPI?.onMeetingAutoEndRequested?.((request) => {
-      requestMeetingRecordingAutoEnd(request, stopRecording, (error, sessionId) => {
-        logger.error(
-          "Meeting auto-end stop failed; recording is still running",
-          { error: error instanceof Error ? error.message : String(error), sessionId },
-          "meeting"
-        );
-      });
+      requestMeetingRecordingAutoEnd(
+        request,
+        (sessionId) => stopRecording(sessionId, "auto-end"),
+        (error, sessionId) => {
+          logger.error(
+            "Meeting auto-end stop failed; recording is still running",
+            { error: error instanceof Error ? error.message : String(error), sessionId },
+            "meeting"
+          );
+        }
+      );
     });
 
     return () => {
@@ -120,8 +139,11 @@ export default function MeetingRecordingMount(): null {
       description: errorKey ? t(errorKey, { provider: argument }) : error,
       variant: warning ? undefined : "destructive",
       duration: needsSignIn || sentinel === "signInExpired" || warning ? 8000 : undefined,
-      actions: needsSignIn ? [{ label: t("common.signIn"), onClick: requestSignIn }] : undefined,
-      actionsAlign: needsSignIn ? "end" : undefined,
+      actions: needsSignIn
+        ? [{ label: t("common.signIn"), onClick: requestSignIn }]
+        : isLocalChoiceRefusal(sentinel)
+          ? providerErrorActions({ settingsTarget: "noteRecording" }, t)
+          : undefined,
     });
     // errorNonce re-fires this toast when the same error repeats back-to-back.
   }, [error, errorNonce, toast, t]);
@@ -167,19 +189,18 @@ export default function MeetingRecordingMount(): null {
         title: t(`${key}.title`),
         description: t(`${key}.description`),
         duration: interruption.recovering ? 8000 : 0,
-        action:
+        actions:
           key === "notes.meeting.systemAudioStopped" && sessionId
-            ? createElement(
-                "button",
+            ? [
                 {
-                  type: "button",
-                  className: "text-xs text-primary underline hover:text-primary/80",
+                  label: t("notes.editor.stop"),
+                  // The warning closes once the recording stops, below.
+                  dismissOnClick: false,
                   onClick: async (): Promise<void> => {
                     await stopRecording(sessionId);
                   },
                 },
-                t("notes.editor.stop")
-              )
+              ]
             : undefined,
       });
       // The provider survives route changes. Keep its warning until the

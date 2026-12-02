@@ -167,3 +167,31 @@ test("reset forgets buffered audio", () => {
   assert.equal(segmenter.bufferedMs, 0);
   assert.equal(segmenter.flush(), null);
 });
+
+test("a chunk reports where its speech ends, not just where the chunk ends", () => {
+  const segmenter = createMeetingChunkSegmenter();
+  const clock = { t: 7_000_000 };
+  const chunks = feed(segmenter, Buffer.concat([hiss(500), tone(2500), hiss(1500)]), { clock });
+  const chunk = chunks[0] ?? segmenter.flush();
+  // Speech ends ~3 s in; the 1.5 s of hiss after it is not speech.
+  const speechEndOffset = chunk.speechEndAt - chunk.startAt;
+  assert.ok(speechEndOffset > 2900 && speechEndOffset < 3150, String(speechEndOffset));
+  assert.ok(chunk.speechEndAt < chunk.endAt);
+  assert.ok(chunk.speechEndAt > chunk.speechStartAt);
+});
+
+test("a silent chunk's speech end falls back to the chunk end", () => {
+  const segmenter = createMeetingChunkSegmenter();
+  segmenter.append(Buffer.alloc(RATE * 2), 3000);
+  const chunk = segmenter.flush();
+  assert.equal(chunk.speechEndAt, chunk.endAt);
+});
+
+test("bufferedStartAt names the capture time of the oldest buffered sample", () => {
+  const segmenter = createMeetingChunkSegmenter();
+  assert.equal(segmenter.bufferedStartAt, null);
+  segmenter.append(tone(1000), 21_000);
+  assert.equal(Math.round(segmenter.bufferedStartAt), 20_000);
+  segmenter.flush();
+  assert.equal(segmenter.bufferedStartAt, null);
+});

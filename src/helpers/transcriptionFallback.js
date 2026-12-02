@@ -1,10 +1,12 @@
+import { isSelfHostedTranscription } from "./selfHostedTranscription.js";
+
 // Where a streaming session's batch fallback goes. "skip" keeps a signed-out
-// cloud user's audio from being diverted to a leftover BYOK provider.
-export function resolveStreamingFallbackTarget({
-  useLocalWhisper,
-  cloudTranscriptionMode,
-  isSignedIn,
-}) {
+// cloud user's audio from being diverted to a leftover BYOK provider. A
+// self-hosted server always gets its own audio back as an upload, whatever
+// cloud mode was left saved.
+export function resolveStreamingFallbackTarget(settings) {
+  const { useLocalWhisper, cloudTranscriptionMode, isSignedIn } = settings;
+  if (!useLocalWhisper && isSelfHostedTranscription(settings)) return "byok";
   const isCloudMode = !useLocalWhisper && cloudTranscriptionMode === "openwhispr";
   if (isCloudMode) return isSignedIn ? "cloud" : "skip";
   return "byok";
@@ -17,26 +19,73 @@ const USER_ACTIONABLE_START_FAILURES = new Set([
   "AUTH_EXPIRED",
   "AUTH_REQUIRED",
   "AUTH_CONTEXT_CHANGED",
+  "TRANSCRIPTION_CANCELLED",
   "ACCOUNT_REQUIRED",
   "UPGRADE_REQUIRED",
   "LIMIT_REACHED",
 ]);
+
+const SARVAM_ACCOUNT_FAILURES = new Set([
+  "API_KEY_MISSING",
+  "PROVIDER_CREDENTIAL_CHANGED",
+  "PROVIDER_AUTH_FAILED",
+  "PROVIDER_ACCESS_DENIED",
+  "PROVIDER_QUOTA_EXHAUSTED",
+]);
+
+export function isSarvamAccountFailure(error) {
+  return SARVAM_ACCOUNT_FAILURES.has(error?.code);
+}
+
+// A device policy's refusal is as final as a workspace's.
+export function isTranscriptionPolicyRefusal(error) {
+  return typeof error?.code === "string" && /^(DEVICE_)?POLICY_/.test(error.code);
+}
 
 // Orukeet over OpenWhispr Cloud sessions, as opposed to a self-hosted server.
 export function isManagedOrukeetStream({ providerName, cloudTranscriptionMode }) {
   return providerName === "orukeet" && cloudTranscriptionMode === "openwhispr";
 }
 
-// Every other managed Orukeet start failure goes to batch rather than losing
-// the dictation: the rollout was turned off for this account, its mint window
-// is exhausted, or the session service, the network, the WebSocket or the
-// session response failed. Scoped to the managed Orukeet route so no other
-// provider's start-failure behavior changes.
-export function resolveStreamingStartFallback({ providerName, cloudTranscriptionMode, result }) {
-  if (!isManagedOrukeetStream({ providerName, cloudTranscriptionMode })) return null;
-  if (USER_ACTIONABLE_START_FAILURES.has(result.code) || result.code?.startsWith("POLICY_")) {
+// AssemblyAI with the user's own key, whose opening audio waits in the renderer.
+export function isByokAssemblyAiStream({ providerName, cloudTranscriptionMode }) {
+  return providerName === "assemblyai" && cloudTranscriptionMode === "byok";
+}
+
+// Routes that open a session per recording. The pill, start cue and Escape act while
+// it connects, and the audio spoken meanwhile is held for it.
+export function holdsAudioUntilConnected({ providerName, cloudTranscriptionMode }) {
+  return (
+    providerName === "sarvam" || isManagedOrukeetStream({ providerName, cloudTranscriptionMode })
+  );
+}
+
+// A stream to the user's own server. Its upload endpoint is on the same server,
+// so a stream that can't start, drops, or never sends its final hands the kept
+// capture to that endpoint instead of losing the recording.
+export function isSelfHostedStream({ providerName, settings }) {
+  return providerName === "orukeet" && isSelfHostedTranscription(settings);
+}
+
+// These routes can transcribe the whole recording over their own batch API
+// when the streaming endpoint is unavailable. Policy and account refusals still apply.
+export function resolveStreamingStartFallback({
+  providerName,
+  cloudTranscriptionMode,
+  result,
+  selfHosted = false,
+}) {
+  if (USER_ACTIONABLE_START_FAILURES.has(result.code) || isTranscriptionPolicyRefusal(result)) {
     return null;
   }
+  if (selfHosted && providerName === "orukeet") {
+    return result.code === "LIVE_STREAM_UNSUPPORTED" ? "live_unsupported" : "session_unavailable";
+  }
+  if (providerName === "sarvam" && cloudTranscriptionMode === "byok") {
+    // A missing or refused key, or a spent budget, would fail the batch upload too.
+    return isSarvamAccountFailure(result) ? null : "session_unavailable";
+  }
+  if (!isManagedOrukeetStream({ providerName, cloudTranscriptionMode })) return null;
   if (result.code === "FEATURE_NOT_ENABLED") return "feature_disabled";
   if (result.code === "RATE_LIMITED") return "rate_limited";
   return "session_unavailable";

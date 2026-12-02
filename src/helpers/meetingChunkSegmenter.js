@@ -172,6 +172,7 @@ function createMeetingChunkSegmenter(options = {}) {
     const frameCount = Math.ceil(sampleCount / frameSamples);
     let voicedFrames = 0;
     let firstVoiced = -1;
+    let lastVoiced = -1;
     let peakRms = 0;
     for (let i = 0; i < frameCount; i += 1) {
       const rms =
@@ -186,6 +187,7 @@ function createMeetingChunkSegmenter(options = {}) {
       if (rms >= voicedLevel) {
         voicedFrames += 1;
         if (firstVoiced < 0) firstVoiced = i;
+        lastVoiced = i;
       }
     }
 
@@ -197,10 +199,15 @@ function createMeetingChunkSegmenter(options = {}) {
       durationMs: msFor(sampleCount),
       voicedMs: voicedFrames * config.frameMs,
       speechStartAt: firstVoiced >= 0 ? timeAtSample(firstVoiced * frameSamples) : null,
+      speechEndAt:
+        lastVoiced >= 0
+          ? timeAtBoundary(Math.min(sampleCount, (lastVoiced + 1) * frameSamples))
+          : null,
       peakFrameRms: peakRms,
       silent: voicedFrames < minVoicedFrames,
     };
     if (chunk.speechStartAt == null) chunk.speechStartAt = chunk.startAt;
+    if (chunk.speechEndAt == null) chunk.speechEndAt = chunk.endAt;
 
     samples.copyWithin(0, sampleCount, length);
     length -= sampleCount;
@@ -254,6 +261,10 @@ function createMeetingChunkSegmenter(options = {}) {
     reset,
     get bufferedMs() {
       return msFor(length);
+    },
+    /** Capture time of the oldest sample still buffered, or null when empty. */
+    get bufferedStartAt() {
+      return length > 0 ? timeAtSample(0) : null;
     },
   };
 }

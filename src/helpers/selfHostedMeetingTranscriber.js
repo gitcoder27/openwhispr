@@ -20,9 +20,41 @@
  * Queued audio is capped (`maxQueuedAudioMs`); past it the oldest chunk is
  * dropped with one `audio_dropped` notice per outage.
  *
+ * Every request is tagged `priority=meeting` (query parameter and
+ * `X-STT-Priority` header), so a voice-stt v2 server lets interactive
+ * dictation preempt meeting chunks. Both are ignored by a server that doesn't
+ * know them; the multipart body stays plain OpenAI-compatible, since a strict
+ * server may refuse an unknown form field and a refused chunk is dropped.
+ *
  * Fetch and timers are injected so the policy is unit-testable. Nothing here
  * logs transcript text, audio or the key.
  */
+
+/** Scheduling class a shared voice-stt server gives Note Recording chunks. */
+const MEETING_PRIORITY = "meeting";
+const PRIORITY_HEADER = "X-STT-Priority";
+
+/**
+ * `base` with `overrides` laid on top, names compared case-insensitively (as
+ * HTTP does) and each override keeping its own spelling.
+ */
+function mergeHeaders(base = {}, overrides = {}) {
+  const merged = { ...base };
+  for (const [name, value] of Object.entries(overrides)) {
+    for (const existing of Object.keys(merged)) {
+      if (existing.toLowerCase() === name.toLowerCase()) delete merged[existing];
+    }
+    merged[name] = value;
+  }
+  return merged;
+}
+
+/** `url` with `priority=<value>` set, leaving every other part as it was. */
+function withPriority(url, priority = MEETING_PRIORITY) {
+  const tagged = new URL(url);
+  tagged.searchParams.set("priority", priority);
+  return tagged.toString();
+}
 
 const DEFAULTS = Object.freeze({
   // A busy server may first finish a dictation, so the budget grows with the chunk.
@@ -71,7 +103,16 @@ const normalizeLanguage = (language) => {
   return /^[a-z]{2,3}$/.test(code) ? code : null;
 };
 
-async function postMeetingChunk({ url, apiKey, wav, language, model, fetchImpl, signal }) {
+async function postMeetingChunk({
+  url,
+  apiKey,
+  requestOptions = {},
+  wav,
+  language,
+  model,
+  fetchImpl,
+  signal,
+}) {
   const form = new FormData();
   form.append("file", new Blob([wav], { type: "audio/wav" }), "meeting-chunk.wav");
   form.append("response_format", "json");
@@ -81,11 +122,18 @@ async function postMeetingChunk({ url, apiKey, wav, language, model, fetchImpl, 
 
   let response;
   try {
-    response = await fetchImpl(url, {
+    // Custom headers first: the request's own auth and priority win over a
+    // custom header of the same name.
+    const headers = mergeHeaders(requestOptions.headers, {
+      [PRIORITY_HEADER]: MEETING_PRIORITY,
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    });
+    response = await fetchImpl(withPriority(url), {
       method: "POST",
-      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+      headers,
       body: form,
       signal,
+      ...(requestOptions.redirect ? { redirect: requestOptions.redirect } : {}),
     });
   } catch (error) {
     if (signal?.aborted) throw error;
@@ -110,6 +158,7 @@ async function postMeetingChunk({ url, apiKey, wav, language, model, fetchImpl, 
 function createSelfHostedMeetingTranscriber({
   url,
   getApiKey = () => "",
+  getRequestOptions = () => ({}),
   language = null,
   model = null,
   fetchImpl = (...args) => fetch(...args),
@@ -229,6 +278,7 @@ function createSelfHostedMeetingTranscriber({
       const text = await postMeetingChunk({
         url,
         apiKey: getApiKey(),
+        requestOptions: getRequestOptions() || {},
         wav: chunk.wav,
         language,
         model,
@@ -380,16 +430,25 @@ function createSelfHostedMeetingTranscriber({
     get queuedAudioMs() {
       return queuedAudioMs();
     },
+    /** Start of the oldest chunk of `source` not yet transcribed (in flight included). */
+    oldestQueuedStartAt(source) {
+      const head = queues[source]?.[0];
+      return Number.isFinite(head?.startAt) ? head.startAt : null;
+    },
     stats,
   };
 }
 
 module.exports = {
+  MEETING_PRIORITY,
+  PRIORITY_HEADER,
   SELF_HOSTED_MEETING_DEFAULTS: DEFAULTS,
   SelfHostedChunkError,
   classifyStatus,
   createSelfHostedMeetingTranscriber,
+  mergeHeaders,
   normalizeLanguage,
   postMeetingChunk,
   selfHostedBatchUrl,
+  withPriority,
 };

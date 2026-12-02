@@ -124,6 +124,9 @@ class HotkeyManager extends EventEmitter {
     this.useHyprland = false;
     this.hyprlandInitializationAttempted = false;
     this.hyprlandRegistrationReady = Promise.resolve();
+    // Completion of dictation startup, including any backend/globalShortcut fallback.
+    // Consumers must not use this to delay the windows or the saved-Hold check.
+    this.registrationReady = Promise.resolve();
     this.kdeManager = null;
     this.useKDE = false;
     // While the GNOME or Hyprland registration waits to read the saved hotkey, the
@@ -216,7 +219,7 @@ class HotkeyManager extends EventEmitter {
       suggestions = ["Control+Super", "Control+Shift+K", "Super+Shift+R"];
     }
 
-    const listenerMissing = this._isWindowsKeyListenerMissing();
+    const listenerUnavailable = this._isWindowsKeyListenerUnavailable();
     // A key another slot holds would only be refused as a conflict. Slots without
     // a callback are placeholders, not registered hotkeys.
     const boundHotkeys = new Set(
@@ -225,7 +228,7 @@ class HotkeyManager extends EventEmitter {
     const isUsable = (hotkey) =>
       hotkey !== failedHotkey &&
       !boundHotkeys.has(hotkey) &&
-      !(listenerMissing && isModifierOnlyHotkey(hotkey));
+      !(listenerUnavailable && isModifierOnlyHotkey(hotkey));
     const usable = suggestions.filter(isUsable);
     return (usable.length > 0 ? usable : FALLBACK_HOTKEYS.filter(isUsable)).slice(0, 3);
   }
@@ -373,6 +376,18 @@ class HotkeyManager extends EventEmitter {
       slot.callback = callback;
       this.slots.set(slotName, slot);
     }
+    // On GNOME Wayland the X11 grab misses Escape while a Wayland app has focus,
+    // so cancel is also bound through the portal. Not in Hold: GNOME keeps one
+    // approved shortcut list per app, so binding cancel would re-ask for Hold's.
+    if (
+      result.success &&
+      slotName === "cancel" &&
+      this.useGnome &&
+      this.gnomeManager &&
+      this.activationMode !== "push"
+    ) {
+      await this.gnomeManager.registerCancelShortcut(hotkey, callback);
+    }
     return result;
   }
 
@@ -422,6 +437,12 @@ class HotkeyManager extends EventEmitter {
           );
           return false;
         });
+    }
+
+    if (slotName === "cancel" && this.useGnome && this.gnomeManager) {
+      this.gnomeManager.unregisterCancelShortcut().catch((err) => {
+        debugLogger.warn("[HotkeyManager] Error unregistering GNOME cancel shortcut:", err.message);
+      });
     }
 
     // Release what was actually registered; native-listener entries are null.
@@ -535,16 +556,14 @@ class HotkeyManager extends EventEmitter {
         "settingsPage.general.hotkey.linuxPttPermissionDescription"
       )}`;
     }
-    if (process.platform === "win32" && hotkey) {
+    if (process.platform === "win32" && reason === "binary_missing" && hotkey) {
       return i18nMain.t("hotkey.errors.windowsKeyListenerMissing", { hotkey });
     }
     return i18nMain.t("windows.pttUnavailable");
   }
 
-  // Windows builds can ship without windows-key-listener.exe (#2005). Only it sees
-  // modifier-only and right-side-modifier hotkeys, so without it the defaults and
-  // suggestions must be regular keys.
-  _isWindowsKeyListenerMissing() {
+  // Only the Windows listener can see modifier-only and right-side hotkeys.
+  _isWindowsKeyListenerUnavailable() {
     return process.platform === "win32" && this.nativeListenerProbe?.().available === false;
   }
 
@@ -598,6 +617,32 @@ class HotkeyManager extends EventEmitter {
       return i18nMain.t("hotkey.errors.holdNeedsRegularKey");
     }
     return this._pushToTalkListenerBlockReason() ?? i18nMain.t("windows.pttUnavailable");
+  }
+
+  // Returns the dictation shortcut that works in Tap, or null if none does.
+  // The caller tells the user about the replacement and the mode change.
+  useWindowsDictationTapFallback() {
+    const slot = this._ensureSlot("dictation");
+    if (!slot.callback) return null;
+
+    const unavailableHotkeys = slot.hotkeys.filter((_hotkey, index) => !slot.accelerators[index]);
+    if (unavailableHotkeys.length > 0) {
+      const workingHotkeys = slot.hotkeys.filter((_hotkey, index) => slot.accelerators[index]);
+      if (workingHotkeys.length > 0) {
+        // Keep the accelerators that are already registered with Electron.
+        slot.hotkeys = workingHotkeys;
+        slot.accelerators = slot.accelerators.filter(Boolean);
+      } else if (
+        !FALLBACK_HOTKEYS.some((hotkey) => this.setupShortcuts(hotkey, slot.callback).success)
+      ) {
+        this.notifyHotkeyFailure(unavailableHotkeys.join(","), {
+          error: i18nMain.t("windows.pttUnavailable"),
+        });
+        return null;
+      }
+      this.notifyActiveHotkey(slot.hotkeys.join(","));
+    }
+    return slot.hotkeys.join(",") || null;
   }
 
   async setActivationMode(mode) {
@@ -1031,6 +1076,13 @@ class HotkeyManager extends EventEmitter {
     return this.gnomeManager.registerKeybinding(gnomeHotkey);
   }
 
+  // Tap only, for the same reason registerSlot keeps cancel off the portal in
+  // Hold. Escape is the key useAudioRecording binds to the cancel slot.
+  async requestGnomeCancelShortcutApproval() {
+    if (!this.useGnome || !this.gnomeManager || this.activationMode === "push") return false;
+    return this.gnomeManager.requestCancelShortcutApproval("Escape");
+  }
+
   async initializeKDEShortcuts(callback) {
     if (process.platform !== "linux" || !KDEShortcutManager.isKDE()) {
       return false;
@@ -1111,6 +1163,7 @@ class HotkeyManager extends EventEmitter {
 
     this.mainWindow = mainWindow;
     this.hotkeyCallback = callback;
+    this.registrationReady = Promise.resolve();
 
     // Try GNOME native shortcuts on any GNOME session (X11 or Wayland).
     // On Wayland: required (globalShortcut/XGrabKey doesn't work globally).
@@ -1134,7 +1187,7 @@ class HotkeyManager extends EventEmitter {
               );
               if (!ok) {
                 this.useGnome = false;
-                this.loadSavedHotkeyOrDefault(mainWindow, callback);
+                return this.loadSavedHotkeyOrDefault(mainWindow, callback);
               }
             }
           } catch (err) {
@@ -1143,12 +1196,14 @@ class HotkeyManager extends EventEmitter {
               err.message
             );
             this.useGnome = false;
-            this.loadSavedHotkeyOrDefault(mainWindow, callback);
+            return this.loadSavedHotkeyOrDefault(mainWindow, callback);
           }
         };
 
         this.nativeRegistrationPending = true;
-        setTimeout(registerGnomeHotkey, HOTKEY_REGISTRATION_DELAY_MS);
+        this.registrationReady = new Promise((resolve) =>
+          setTimeout(resolve, HOTKEY_REGISTRATION_DELAY_MS)
+        ).then(registerGnomeHotkey);
         this.isInitialized = true;
         return;
       }
@@ -1184,7 +1239,7 @@ class HotkeyManager extends EventEmitter {
               );
               if (!ok) {
                 this.useHyprland = false;
-                this.loadSavedHotkeyOrDefault(mainWindow, callback);
+                return this.loadSavedHotkeyOrDefault(mainWindow, callback);
               }
             }
           } catch (err) {
@@ -1193,14 +1248,15 @@ class HotkeyManager extends EventEmitter {
               err.message
             );
             this.useHyprland = false;
-            this.loadSavedHotkeyOrDefault(mainWindow, callback);
+            return this.loadSavedHotkeyOrDefault(mainWindow, callback);
           }
         };
 
         this.nativeRegistrationPending = true;
-        this.hyprlandRegistrationReady = new Promise((resolve) =>
+        this.registrationReady = new Promise((resolve) =>
           setTimeout(resolve, HOTKEY_REGISTRATION_DELAY_MS)
         ).then(registerHyprlandHotkey);
+        this.hyprlandRegistrationReady = this.registrationReady;
         this.isInitialized = true;
         return;
       }
@@ -1244,7 +1300,7 @@ class HotkeyManager extends EventEmitter {
               this.kdeManager.close();
               this.kdeManager = null;
               this.useKDE = false;
-              this.loadSavedHotkeyOrDefault(mainWindow, callback);
+              return this.loadSavedHotkeyOrDefault(mainWindow, callback);
             }
           } catch (err) {
             debugLogger.log(
@@ -1254,11 +1310,13 @@ class HotkeyManager extends EventEmitter {
             this.kdeManager?.close();
             this.kdeManager = null;
             this.useKDE = false;
-            this.loadSavedHotkeyOrDefault(mainWindow, callback);
+            return this.loadSavedHotkeyOrDefault(mainWindow, callback);
           }
         };
 
-        setTimeout(registerKDEHotkey, HOTKEY_REGISTRATION_DELAY_MS);
+        this.registrationReady = new Promise((resolve) =>
+          setTimeout(resolve, HOTKEY_REGISTRATION_DELAY_MS)
+        ).then(registerKDEHotkey);
         this.isInitialized = true;
         return;
       }
@@ -1277,15 +1335,17 @@ class HotkeyManager extends EventEmitter {
         debugLogger.log(`[HotkeyManager] Hotkey "${envHotkey}" registered from env`);
       } else {
         debugLogger.log(`[HotkeyManager] Env hotkey "${envHotkey}" failed, waiting for page`);
-        this.loadSavedHotkeyOrDefault(mainWindow, callback);
+        this.registrationReady = this.loadSavedHotkeyOrDefault(mainWindow, callback);
       }
     } else {
-      const loadHotkey = () => this.loadSavedHotkeyOrDefault(mainWindow, callback);
-      if (mainWindow.webContents.isLoading()) {
-        mainWindow.webContents.once("did-finish-load", loadHotkey);
-      } else {
-        loadHotkey();
-      }
+      this.registrationReady = new Promise((resolve) => {
+        const loadHotkey = () => resolve(this.loadSavedHotkeyOrDefault(mainWindow, callback));
+        if (mainWindow.webContents.isLoading()) {
+          mainWindow.webContents.once("did-finish-load", loadHotkey);
+        } else {
+          loadHotkey();
+        }
+      });
     }
 
     this.isInitialized = true;
@@ -1361,10 +1421,12 @@ class HotkeyManager extends EventEmitter {
         const fallbackResult = this.setupShortcuts(fallback, callback);
         if (fallbackResult.success) {
           debugLogger.log(`[HotkeyManager] Fallback hotkey "${fallback}" registered successfully`);
-          // Only persist to .env (for loadSavedHotkeyOrDefault fallback path).
-          // Do NOT update localStorage — it holds the user's preferred hotkey so the
-          // app retries it on next startup once the conflict is resolved.
-          await this._persistHotkeyToEnvFile(fallback);
+          // A fallback found without the Windows listener (blocked this session, or
+          // its binary missing as in #2005) isn't saved, so the next launch retries
+          // the saved hotkey (e.g. a re-created window after the helper was blocked).
+          if (!this._isWindowsKeyListenerUnavailable()) {
+            await this._persistHotkeyToEnvFile(fallback);
+          }
           this.notifyActiveHotkey(fallback);
           this.notifyHotkeyFallback(replacedHotkey, fallback);
           return;
@@ -1465,7 +1527,7 @@ class HotkeyManager extends EventEmitter {
    */
   getEffectiveDefaultHotkey() {
     if (process.platform === "darwin") return "GLOBE";
-    if (this._isWindowsKeyListenerMissing()) return FALLBACK_HOTKEYS[0];
+    if (this._isWindowsKeyListenerUnavailable()) return FALLBACK_HOTKEYS[0];
     if (process.platform !== "linux") return DEFAULT_HOTKEY;
 
     const isX11 = !GnomeShortcutManager.isWayland();

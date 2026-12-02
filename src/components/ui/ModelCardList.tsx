@@ -23,6 +23,8 @@ export interface ModelCardOption {
   recommended?: boolean;
   // Shown grayed out and can't be picked; a downloaded one can still be deleted.
   legacy?: boolean;
+  policyBlocked?: boolean;
+  policyRefusal?: { labelKey: string; hintKey: string };
 }
 
 const COLOR_CONFIG: Record<
@@ -80,7 +82,8 @@ export function ModelCard({
   const isDownloading = model.isDownloading;
   const modelIsCancelling = model.isCancelling ?? false;
   const isLegacy = Boolean(model.legacy);
-  const isSelectable = !isLegacy && (!isLocalMode || (isDownloaded && !isSelected));
+  const isBlocked = Boolean(model.policyBlocked);
+  const isSelectable = !isLegacy && !isBlocked && (!isLocalMode || (isDownloaded && !isSelected));
   const specHref = model.specUrl ? withUtm(model.specUrl, "model_spec") : undefined;
 
   const handleCardClick = () => {
@@ -94,6 +97,7 @@ export function ModelCard({
         : "bg-muted-foreground/30";
     }
     if (isDownloaded) {
+      // Same static glow as the cloud dot — an infinite pulse here burned idle GPU.
       return isSelected
         ? "bg-primary shadow-[0_0_6px_oklch(0.62_0.22_260/0.6)]"
         : "bg-success shadow-[0_0_4px_rgba(34,197,94,0.5)]";
@@ -107,20 +111,26 @@ export function ModelCard({
   return (
     <div
       onClick={handleCardClick}
-      title={isLegacy ? t("models.legacyHint") : undefined}
-      aria-disabled={isLegacy || undefined}
+      title={
+        isBlocked
+          ? t(model.policyRefusal?.hintKey ?? "models.policy.modelBlocked")
+          : isLegacy
+            ? t("models.legacyHint")
+            : undefined
+      }
+      aria-disabled={isLegacy || isBlocked || undefined}
       className={`relative w-full p-2 rounded-md border text-start transition-colors duration-200 group overflow-hidden ${
-        isSelected ? styles.selected : isLegacy ? LEGACY_CARD_CLASS : styles.default
+        isSelected && !isBlocked
+          ? styles.selected
+          : isLegacy || isBlocked
+            ? LEGACY_CARD_CLASS
+            : styles.default
       } ${isSelectable ? "cursor-pointer" : ""}`}
     >
       <div className="flex items-center gap-1.5">
         <div
           className={`w-1.5 h-1.5 rounded-full shrink-0 ${getStatusDotClass()} ${
-            isSelected && isDownloaded
-              ? "animate-[pulse-glow_2s_ease-in-out_infinite]"
-              : isDownloading
-                ? "animate-[spinner-rotate_1s_linear_infinite]"
-                : ""
+            isDownloading ? "animate-[spinner-rotate_1s_linear_infinite]" : ""
           }`}
         />
 
@@ -167,9 +177,14 @@ export function ModelCard({
           </a>
         )}
 
-        {model.recommended && (
+        {model.recommended && !isBlocked && (
           <span className="text-xs font-medium text-primary px-1.5 py-0.5 bg-primary/10 rounded-sm shrink-0">
             {t("common.recommended")}
+          </span>
+        )}
+        {isBlocked && (
+          <span className="text-xs text-muted-foreground">
+            {t(model.policyRefusal?.labelKey ?? "models.policy.notApproved")}
           </span>
         )}
         {isLegacy && (
@@ -179,7 +194,7 @@ export function ModelCard({
         )}
 
         <div className="ms-auto flex items-center gap-1.5 shrink-0">
-          {isSelected && (
+          {isSelected && !isBlocked && (
             <span className="text-xs font-medium text-primary px-2 py-0.5 bg-primary/10 rounded-sm">
               {t("common.active")}
             </span>
@@ -193,9 +208,10 @@ export function ModelCard({
                     e.stopPropagation();
                     onDelete?.(model.value);
                   }}
+                  aria-label={t("common.delete")}
                   size="icon"
                   variant="ghost"
-                  className="size-6 text-muted-foreground/70 hover:text-destructive opacity-0 group-hover:opacity-100 transition-[color,opacity,transform] active:scale-95"
+                  className={`size-6 text-muted-foreground/70 hover:text-destructive ${isBlocked ? "" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"} transition-[color,opacity,transform] active:scale-95`}
                 >
                   <Trash2 size={12} />
                 </Button>
@@ -213,7 +229,7 @@ export function ModelCard({
                   <X size={11} className="me-0.5" />
                   {modelIsCancelling ? "..." : t("common.cancel")}
                 </Button>
-              ) : isLegacy ? null : (
+              ) : isLegacy || isBlocked ? null : (
                 <Button
                   onClick={(e) => {
                     e.stopPropagation();
@@ -274,7 +290,7 @@ export default function ModelCardList({
         <ModelCard
           key={model.value}
           model={model}
-          isSelected={selectedModel === model.value}
+          isSelected={selectedModel === model.value && !model.policyBlocked}
           onSelect={onModelSelect}
           colorScheme={colorScheme}
           truncateDescription={truncateDescription}

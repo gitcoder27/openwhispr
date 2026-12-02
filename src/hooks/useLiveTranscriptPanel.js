@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createLatestValueScheduler } from "../utils/latestValueScheduler";
+import { EMPTY_LIVE_HUD, liveHudText, reduceLiveHud } from "../utils/liveGhostText";
 import {
   getLiveTranscriptEntranceTimeline,
   LIVE_TRANSCRIPT_ENTRANCE_TIMING,
@@ -11,17 +12,18 @@ const LIVE_TRANSCRIPT_RENDER_INTERVAL_MS = 50;
 const LIVE_TRANSCRIPT_SHELL_GROW_MS = 180;
 const LIVE_TRANSCRIPT_CLOSE_UNMOUNT_MS = 320;
 const LIVE_TRANSCRIPT_FINAL_HIDE_MS = 4000;
+// The ghost HUD's final text is already in the app it was dictated into, so
+// it only lingers long enough to read as committed.
+const LIVE_GHOST_FINAL_HIDE_MS = 1500;
 
 /**
  * Owns the live transcript panel: its open/close/entrance choreography, the
  * buffered text scheduler, and the measure-then-reveal pipeline that keeps a
  * new transcript line from pushing the panel up before its BrowserWindow
- * catches up. The assistant panel always wins the shared surface, checked
- * through `assistantOpenRef`.
+ * catches up.
  */
 export function useLiveTranscriptPanel({
   resizeToContent,
-  assistantOpenRef,
   onWillOpen,
   isRecording,
   isProcessing,
@@ -34,6 +36,12 @@ export function useLiveTranscriptPanel({
   const [phase, setPhase] = useState("listening");
   const [entrancePhase, setEntrancePhase] = useState("idle");
   const [manuallyCollapsed, setManuallyCollapsed] = useState(false);
+  // A self-hosted voice-stt v2 stream drives the panel as a ghost-text HUD:
+  // compact, click-through, no controls, stable words solid, the tail ghosted.
+  const [ghost, setGhost] = useState(false);
+  const [hud, setHud] = useState(EMPTY_LIVE_HUD);
+  const ghostRef = useRef(false);
+  const hudRef = useRef(EMPTY_LIVE_HUD);
 
   const openRef = useRef(open);
   const suppressedRef = useRef(false);
@@ -100,6 +108,23 @@ export function useLiveTranscriptPanel({
     setMeasurementText(sourceTextRef.current);
     setText(sourceTextRef.current);
   }, []);
+
+  const applyHud = useCallback((event) => {
+    const next = reduceLiveHud(hudRef.current, event);
+    if (next === hudRef.current) return false;
+    hudRef.current = next;
+    setHud(next);
+    return true;
+  }, []);
+
+  const setGhostMode = useCallback(
+    (value) => {
+      ghostRef.current = value;
+      setGhost(value);
+      if (!value) applyHud({ kind: "reset" });
+    },
+    [applyHud]
+  );
 
   const resetText = useCallback(() => {
     textSchedulerRef.current.cancel();
@@ -192,15 +217,16 @@ export function useLiveTranscriptPanel({
         if (clear) {
           resetText();
           setPhase("listening");
+          setGhostMode(false);
         }
       }, LIVE_TRANSCRIPT_CLOSE_UNMOUNT_MS);
     },
-    [clearEntranceTimers, clearFinalHide, resetText]
+    [clearEntranceTimers, clearFinalHide, resetText, setGhostMode]
   );
 
   const openPanel = useCallback(() => {
     clearFinalHide();
-    if (suppressedRef.current || assistantOpenRef.current || openRef.current) {
+    if (suppressedRef.current || openRef.current) {
       return;
     }
     if (openPromiseRef.current) return;
@@ -209,18 +235,14 @@ export function useLiveTranscriptPanel({
     clearEntranceTimers();
     const generation = ++openGenerationRef.current;
     // Reserve adaptive sizing immediately. The generic size ladder must not
-    // issue a recording/assistant resize while this entrance is awaiting the
+    // issue a recording resize while this entrance is awaiting the
     // native compositor.
     openRef.current = true;
     const openPromise = (async () => {
       // Live Transcript owns an adaptive footprint. Enter at its footer-sized
-      // surface instead of flashing the full Agent window before measurement.
+      // surface instead of flashing a full-size window before measurement.
       await requestHeight(LIVE_TRANSCRIPT_SURFACE_LIMITS.minHeight);
-      if (
-        generation !== openGenerationRef.current ||
-        suppressedRef.current ||
-        assistantOpenRef.current
-      ) {
+      if (generation !== openGenerationRef.current || suppressedRef.current) {
         if (generation === openGenerationRef.current) {
           openRef.current = false;
         }
@@ -282,7 +304,6 @@ export function useLiveTranscriptPanel({
       }
     });
   }, [
-    assistantOpenRef,
     clearEntranceTimers,
     clearFinalHide,
     onWillOpen,
@@ -298,11 +319,14 @@ export function useLiveTranscriptPanel({
 
   const scheduleFinalHide = useCallback(() => {
     clearFinalHide();
-    finalHideTimerRef.current = setTimeout(() => {
-      finalHideTimerRef.current = null;
-      if (finalHoldRef.current || phaseRef.current !== "final" || !openRef.current) return;
-      close({ clear: true });
-    }, LIVE_TRANSCRIPT_FINAL_HIDE_MS);
+    finalHideTimerRef.current = setTimeout(
+      () => {
+        finalHideTimerRef.current = null;
+        if (finalHoldRef.current || phaseRef.current !== "final" || !openRef.current) return;
+        close({ clear: true });
+      },
+      ghostRef.current ? LIVE_GHOST_FINAL_HIDE_MS : LIVE_TRANSCRIPT_FINAL_HIDE_MS
+    );
   }, [clearFinalHide, close]);
 
   const holdFinal = useCallback(
@@ -325,12 +349,13 @@ export function useLiveTranscriptPanel({
       if (!finalText) return;
       suppressedRef.current = false;
       setManuallyCollapsed(false);
+      if (ghostRef.current) applyHud({ kind: "final", text: finalText });
       updateText(finalText, { immediate: true });
       setPhase("final");
       openPanel();
       scheduleFinalHide();
     },
-    [openPanel, scheduleFinalHide, updateText]
+    [applyHud, openPanel, scheduleFinalHide, updateText]
   );
 
   // Errors replace the live transcript surface, so unmount it immediately
@@ -351,7 +376,8 @@ export function useLiveTranscriptPanel({
     resetText();
     setPhase("listening");
     setEntrancePhase("idle");
-  }, [clearEntranceTimers, clearFinalHide, resetText]);
+    setGhostMode(false);
+  }, [clearEntranceTimers, clearFinalHide, resetText, setGhostMode]);
 
   useEffect(() => {
     const reveal = () => {
@@ -360,6 +386,7 @@ export function useLiveTranscriptPanel({
 
     const disposeText = window.electronAPI?.onPreviewText?.((incoming) => {
       clearFinalHide();
+      if (ghostRef.current) setGhostMode(false);
       const value = incoming?.trim?.() || "";
       updateText(value);
       setPhase(value ? "live" : "listening");
@@ -367,6 +394,7 @@ export function useLiveTranscriptPanel({
     });
     const disposeAppend = window.electronAPI?.onPreviewAppend?.((chunk) => {
       clearFinalHide();
+      if (ghostRef.current) setGhostMode(false);
       const value = chunk?.trim?.();
       if (!value) return;
       const current = sourceTextRef.current;
@@ -385,10 +413,25 @@ export function useLiveTranscriptPanel({
         close({ clear: true });
         return;
       }
+      if (ghostRef.current) applyHud({ kind: "final", text: value });
       updateText(value, { immediate: true });
       setPhase("final");
       reveal();
       scheduleFinalHide();
+    });
+    const disposeLive = window.electronAPI?.onPreviewLive?.((event) => {
+      if (event?.kind === "vad") {
+        if (ghostRef.current) applyHud(event);
+        return;
+      }
+      if (event?.kind !== "partial" || phaseRef.current === "final") return;
+      if (!ghostRef.current) setGhostMode(true);
+      if (!applyHud(event)) return;
+      clearFinalHide();
+      const value = liveHudText(hudRef.current);
+      updateText(value);
+      setPhase(value ? "live" : "listening");
+      reveal();
     });
     const disposeHide = window.electronAPI?.onPreviewHide?.(() => {
       close({ clear: true });
@@ -399,9 +442,10 @@ export function useLiveTranscriptPanel({
       disposeAppend?.();
       disposeHold?.();
       disposeResult?.();
+      disposeLive?.();
       disposeHide?.();
     };
-  }, [clearFinalHide, close, openPanel, scheduleFinalHide, updateText]);
+  }, [applyHud, clearFinalHide, close, openPanel, scheduleFinalHide, setGhostMode, updateText]);
 
   useLayoutEffect(() => {
     reopenEligibleRef.current = shouldOfferLiveTranscriptReopen({
@@ -431,13 +475,17 @@ export function useLiveTranscriptPanel({
       // An open panel is reused without another entrance to resume its text.
       contentReadyRef.current = contentWasReady;
       setPhase("listening");
+      // An open ghost HUD stays a ghost HUD for the next recording, rather than
+      // flashing the classic panel's controls until its first partial; classic
+      // preview text turns it off. Only the previous stream's words and seq go.
+      applyHud({ kind: "reset" });
     }
     previousNormalRecordingRef.current = normalRecording;
 
     if (isRecording && isAssistantVoice && mounted) {
       close({ clear: true });
     }
-  }, [isAssistantVoice, isRecording, mounted, close, resetText]);
+  }, [isAssistantVoice, isRecording, mounted, close, resetText, applyHud]);
 
   useEffect(() => {
     if (!isAssistantVoice && (isRecording || isProcessing)) return;
@@ -463,6 +511,8 @@ export function useLiveTranscriptPanel({
     phase,
     entrancePhase,
     manuallyCollapsed,
+    ghost,
+    hud,
     openRef,
     requestHeight,
     close,

@@ -39,7 +39,7 @@ async function setup(t) {
     cachePrefix: "openwhispr-audio-policy-batch-",
     mockModules: {
       "/services/fileTranscription": `export async function transcribeFileWithSpeakers(...args) { globalThis.__audioPolicyBatch.calls.push(args); return globalThis.__audioPolicyBatch.transcribe(); }`,
-      "/services/managedTranscription": `export const isManagedTranscriptionActive = () => true;`,
+      "/services/managedTranscription": `export const isManagedTranscriptionActive = () => !globalThis.__audioPolicyBatch.localRoute;`,
       "/services/uploadNotes": `export async function saveUploadNote(...args) { globalThis.__audioPolicyBatch.saved.push(args); return { success: true, note: { id: 7 } }; } export const uploadTitleFallback = () => "Audio";`,
       "/stores/settingsStore": `export const getSettings = () => ({});`,
     },
@@ -64,8 +64,13 @@ async function setup(t) {
   const items = () =>
     store.useBatchQueueStore
       .getState()
-      .queue.map(({ status, error, stoppedByPolicy }) => ({ status, error, stoppedByPolicy }));
-  return { store, calls, saved, cancelled, results, setPolicy, usePolicyStore, run, items };
+      .queue.map(({ status, error, retryOnNextRun }) => ({ status, error, retryOnNextRun }));
+  return { store, vite, calls, saved, cancelled, results, setPolicy, usePolicyStore, run, items };
+}
+
+async function setupShared(t) {
+  installBrowserGlobals(t);
+  return createRendererServer(t, { cachePrefix: "openwhispr-upload-refusal-codes-" });
 }
 
 test("upload restrictions prevent a managed-provider batch from starting", async (t) => {
@@ -74,6 +79,53 @@ test("upload restrictions prevent a managed-provider batch from starting", async
   store.processBatchQueue({ transcription, folderId: null }, diarization);
   assert.equal(store.useBatchQueueStore.getState().isProcessing, false);
   assert.equal(calls.length, 0);
+});
+
+test("a managed batch with a saved Sarvam preference has no personal upload credential", async (t) => {
+  const { store, calls, results } = await setup(t);
+  store.processBatchQueue(
+    {
+      transcription: {
+        cloudTranscriptionProvider: "sarvam",
+        getApiKey: () => assert.fail("managed uploads do not use the saved personal key"),
+      },
+      folderId: null,
+    },
+    diarization
+  );
+  await flush();
+  assert.equal(calls[0][1].sarvamKeyGeneration, null);
+  globalThis.__audioPolicyBatch.localRoute = true;
+  results[0]({ success: true, text: "Managed transcript" });
+  await flush();
+  assert.equal(calls[1][1].sarvamKeyGeneration, null);
+  results[1]({ success: false, code: "PROVIDER_CREDENTIAL_CHANGED" });
+  await flush();
+});
+
+test("a personal Sarvam batch shows each finished piece as progress", async (t) => {
+  const { store, calls, usePolicyStore } = await setup(t);
+  usePolicyStore.setState({ status: "unmanaged", policy: null });
+  globalThis.__audioPolicyBatch.localRoute = true;
+  let report;
+  Object.assign(globalThis.window.electronAPI, {
+    getSarvamKeyGeneration: async () => 3,
+    onUploadTranscriptionProgress: (listener) => {
+      report = listener;
+      return () => (report = undefined);
+    },
+  });
+  store.processBatchQueue(
+    {
+      transcription: { cloudTranscriptionProvider: "sarvam", getApiKey: () => "" },
+      folderId: null,
+    },
+    diarization
+  );
+  await flush();
+  assert.equal(calls[0][1].sarvamKeyGeneration, 3);
+  report({ chunksCompleted: 1, chunksTotal: 2 });
+  assert.equal(store.useBatchQueueStore.getState().queue[0].progress, 45);
 });
 
 test("an upload restriction cancels an active batch and discards late results; meeting-only restrictions leave it running", async (t) => {
@@ -93,8 +145,8 @@ test("an upload restriction cancels an active batch and discards late results; m
   assert.deepEqual(
     items(),
     [
-      { status: "error", error: en.notes.upload.disabledByOrg, stoppedByPolicy: true },
-      { status: "queued", error: undefined, stoppedByPolicy: undefined },
+      { status: "error", error: en.notes.upload.disabledByOrg, retryOnNextRun: true },
+      { status: "queued", error: undefined, retryOnNextRun: undefined },
     ],
     "the item in flight names the org; the rest wait to be retried"
   );
@@ -102,8 +154,6 @@ test("an upload restriction cancels an active batch and discards late results; m
 
 test("a batch stopped by policy shows the page banner's reason for that policy", async (t) => {
   for (const [policy, expected] of [
-    [{ status: "error", policy: null }, en.common.policyUnresolved],
-    [{ status: "loading", policy: null }, en.common.policyUnresolved],
     [
       {
         status: "managed",
@@ -120,6 +170,18 @@ test("a batch stopped by policy shows the page banner's reason for that policy",
   }
 });
 
+for (const status of ["error", "loading"]) {
+  test(`a policy that's ${status} leaves a running batch running`, async (t) => {
+    const { store, cancelled, usePolicyStore, run } = await setup(t);
+    await run();
+
+    usePolicyStore.setState({ status, policy: null });
+
+    assert.equal(store.useBatchQueueStore.getState().isProcessing, true);
+    assert.equal(cancelled.length, 0);
+  });
+}
+
 test("a server's policy refusal ends the run and leaves the rest queued", async (t) => {
   const { store, calls, results, run, items } = await setup(t);
   await run();
@@ -129,8 +191,8 @@ test("a server's policy refusal ends the run and leaves the rest queued", async 
   assert.equal(calls.length, 1, "the next item isn't sent to be refused too");
   assert.equal(store.useBatchQueueStore.getState().isProcessing, false);
   assert.deepEqual(items(), [
-    { status: "error", error: "disabledByOrg", stoppedByPolicy: true },
-    { status: "queued", error: undefined, stoppedByPolicy: undefined },
+    { status: "error", error: "disabledByOrg", retryOnNextRun: true },
+    { status: "queued", error: undefined, retryOnNextRun: undefined },
   ]);
 });
 
@@ -140,7 +202,7 @@ test("Transcribe retries the item policy stopped along with the rest once upload
   setPolicy(true, false);
   await run();
   assert.equal(calls.length, 1, "Transcribe stays refused while uploads are off");
-  assert.equal(items()[0].stoppedByPolicy, true, "the reason stays shown until then");
+  assert.equal(items()[0].retryOnNextRun, true, "the reason stays shown until then");
 
   setPolicy(true, true);
   await run();
@@ -171,4 +233,66 @@ test("Cancel all still cancels every unfinished item", async (t) => {
       { status: "error", error: "batchCancelled" },
     ]
   );
+});
+
+for (const [label, settings, approved, keeps] of [
+  ["revoking its model stops the run", {}, ["small"], false],
+  ["a list that still approves its model leaves it running", {}, ["base", "small"], true],
+  [
+    "a cloud upload with a stale refused model keeps running",
+    { uploadTranscriptionMode: "openwhispr", uploadUseLocalWhisper: false },
+    ["small"],
+    true,
+  ],
+]) {
+  test(`a batch: ${label}`, async (t) => {
+    const { managedPolicy } = require("../helpers/harness/policyFixtures");
+    const { store, cancelled, usePolicyStore, run, items, vite } = await setup(t);
+    globalThis.__audioPolicyBatch.localRoute = true;
+    const { useSettingsStore } = await vite.ssrLoadModule("/stores/settingsStore.ts");
+    useSettingsStore.setState({
+      uploadTranscriptionMode: "local",
+      uploadUseLocalWhisper: true,
+      uploadLocalTranscriptionProvider: "whisper",
+      uploadWhisperModel: "base",
+      localTranscriptionProvider: "whisper",
+      whisperModel: "base",
+      ...settings,
+    });
+    const approve = (allowedLocalModels) =>
+      usePolicyStore.setState({
+        status: "managed",
+        appVersion: "1.11.1",
+        policy: managedPolicy({
+          transcription: { allowedModes: ["local", "openwhispr"], allowedLocalModels },
+        }),
+      });
+    approve(["base"]);
+    await run();
+
+    approve(approved);
+
+    assert.equal(store.useBatchQueueStore.getState().isProcessing, keeps);
+    assert.equal(cancelled.length, keeps ? 0 : 1);
+    if (!keeps) {
+      assert.deepEqual(items(), [
+        { status: "error", error: en.models.policy.modelBlocked, retryOnNextRun: true },
+        { status: "queued", error: undefined, retryOnNextRun: undefined },
+      ]);
+    }
+  });
+}
+
+test("a local model refusal stops a batch, as every later item would meet it too", async (t) => {
+  const { isUploadPolicyRefusal } = await (
+    await setupShared(t)
+  ).ssrLoadModule("/components/notes/shared.ts");
+  for (const code of [
+    "POLICY_MODEL_BLOCKED",
+    "POLICY_LOCAL_MODE_BLOCKED",
+    "POLICY_APP_VERSION_BLOCKED",
+  ]) {
+    assert.equal(isUploadPolicyRefusal({ code }), true, code);
+  }
+  assert.equal(isUploadPolicyRefusal({ code: "NETWORK_ERROR" }), false);
 });

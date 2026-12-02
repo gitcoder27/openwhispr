@@ -3172,10 +3172,13 @@ test("a self-hosted stream dropped mid-recording keeps recording and uploads it"
     },
   });
   const { manager, errors, selfHostedUploads } = createSelfHostedManager(AudioManager, provider);
+  const liveEvents = [];
+  manager.onLiveTranscript = (event) => liveEvents.push(event);
 
   assert.equal(await manager.startStreamingRecording(), true);
   raise("Orukeet connection closed before completion");
   assert.equal(manager.isStreaming, true, "the recording is not cut off");
+  assert.deepEqual(liveEvents, [{ kind: "ended" }], "the live HUD hides rather than freezing");
   assert.equal(manager._streamingStopPromise, null);
   await manager.stopStreamingRecording();
 

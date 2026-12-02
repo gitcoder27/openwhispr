@@ -270,7 +270,7 @@ test("the HUD's final text replaces the ghost tail and closes sooner than the cl
   assert.equal(getPanel().ghost, false, "closing clears the ghost mode");
 });
 
-test("classic preview text turns ghost mode off, and a new recording starts without it", async (t) => {
+test("classic preview text turns ghost mode off; a back-to-back recording keeps the HUD, not its words", async (t) => {
   const { getPanel, emit, rerender } = await mountPanel(t);
   const clock = captureClock(t);
   await emit("onPreviewLive", { kind: "partial", text: "a", unstable: "a", seq: 1 });
@@ -279,13 +279,25 @@ test("classic preview text turns ghost mode off, and a new recording starts with
   assert.equal(getPanel().ghost, false);
   assert.equal(getPanel().hud.seq, 0);
 
-  await emit("onPreviewLive", { kind: "partial", text: "b", unstable: "b", seq: 1 });
+  await emit("onPreviewLive", { kind: "partial", text: "b", unstable: "b", seq: 3 });
+  await emit("onPreviewLive", { kind: "vad", speaking: true });
   assert.equal(getPanel().ghost, true);
   await rerender({ isRecording: false });
   await rerender({ isRecording: true });
-  assert.equal(getPanel().ghost, false);
+  assert.equal(
+    getPanel().ghost,
+    true,
+    "an open HUD doesn't flash the classic panel's controls before the next partial"
+  );
   assert.equal(getPanel().hud.seq, 0, "the next stream's seq 1 isn't stale");
-  await clock.advance(10);
+  assert.equal(getPanel().hud.speaking, false);
+  await emit("onPreviewLive", { kind: "partial", text: "next", unstable: "next", seq: 1 });
+  assert.equal(getPanel().hud.unstable, "next");
+
+  await emit("onPreviewHide");
+  await clock.advance(400);
+  assert.equal(getPanel().mounted, false);
+  assert.equal(getPanel().ghost, false, "a hidden HUD leaves no ghost mode behind");
 });
 
 async function renderPanel(t, props) {

@@ -475,15 +475,17 @@ export function useLiveTranscriptPanel({
       // An open panel is reused without another entrance to resume its text.
       contentReadyRef.current = contentWasReady;
       setPhase("listening");
-      // A new recording decides afresh whether it streams live partials.
-      setGhostMode(false);
+      // An open ghost HUD stays a ghost HUD for the next recording, rather than
+      // flashing the classic panel's controls until its first partial; classic
+      // preview text turns it off. Only the previous stream's words and seq go.
+      applyHud({ kind: "reset" });
     }
     previousNormalRecordingRef.current = normalRecording;
 
     if (isRecording && isAssistantVoice && mounted) {
       close({ clear: true });
     }
-  }, [isAssistantVoice, isRecording, mounted, close, resetText, setGhostMode]);
+  }, [isAssistantVoice, isRecording, mounted, close, resetText, applyHud]);
 
   useEffect(() => {
     if (!isAssistantVoice && (isRecording || isProcessing)) return;

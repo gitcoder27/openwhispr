@@ -862,6 +862,10 @@ export const useAudioRecording = (toast, options = {}) => {
         if (!shouldDisplayDictationPreview(true, !!audioManagerRef.current?.voiceAgentRequested)) {
           return;
         }
+        if (event?.kind === "ended") {
+          window.electronAPI?.hideDictationPreview?.();
+          return;
+        }
         window.electronAPI
           ?.updateDictationLivePreview?.(event)
           ?.catch?.((error) =>

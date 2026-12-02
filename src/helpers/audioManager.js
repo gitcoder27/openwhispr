@@ -6494,6 +6494,12 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         // rather than cutting the user off behind an error.
         if (failsOver) {
           this._streamingFailoverReason ??= "stream_no_final";
+          // The live HUD would otherwise freeze on its last partial while the
+          // recording carries on for the upload; the pill goes back to its
+          // waveform instead.
+          if (this._activeStreamingConfig?.selfHostedStream) {
+            this.onLiveTranscript?.({ kind: "ended" });
+          }
           return;
         }
         if (!this._activeStreamingConfig?.sarvamFailure) {

@@ -110,7 +110,8 @@ test("a meeting's chunks reach the server one at a time, as 16 kHz WAV, timed by
 
   assert.equal(mock.state.maxInFlight, 1, "never more than one request in flight");
   for (const request of mock.state.requests) {
-    assert.equal(request.url, "/v1/audio/transcriptions");
+    assert.equal(request.url, "/v1/audio/transcriptions?priority=meeting");
+    assert.equal(request.headers["x-stt-priority"], "meeting");
     assert.equal(request.auth, "Bearer k");
     assert.equal(request.language, "de");
     assert.equal(request.sampleRate, 16000);

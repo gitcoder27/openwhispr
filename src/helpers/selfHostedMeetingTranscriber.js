@@ -20,9 +20,19 @@
  * Queued audio is capped (`maxQueuedAudioMs`); past it the oldest chunk is
  * dropped with one `audio_dropped` notice per outage.
  *
+ * Every request is tagged `priority=meeting` (query parameter and
+ * `X-STT-Priority` header), so a voice-stt v2 server lets interactive
+ * dictation preempt meeting chunks. Both are ignored by a server that doesn't
+ * know them; the multipart body stays plain OpenAI-compatible, since a strict
+ * server may refuse an unknown form field and a refused chunk is dropped.
+ *
  * Fetch and timers are injected so the policy is unit-testable. Nothing here
  * logs transcript text, audio or the key.
  */
+
+/** Scheduling class a shared voice-stt server gives Note Recording chunks. */
+const MEETING_PRIORITY = "meeting";
+const PRIORITY_HEADER = "X-STT-Priority";
 
 /**
  * `base` with `overrides` laid on top, names compared case-insensitively (as
@@ -37,6 +47,13 @@ function mergeHeaders(base = {}, overrides = {}) {
     merged[name] = value;
   }
   return merged;
+}
+
+/** `url` with `priority=<value>` set, leaving every other part as it was. */
+function withPriority(url, priority = MEETING_PRIORITY) {
+  const tagged = new URL(url);
+  tagged.searchParams.set("priority", priority);
+  return tagged.toString();
 }
 
 const DEFAULTS = Object.freeze({
@@ -105,13 +122,13 @@ async function postMeetingChunk({
 
   let response;
   try {
-    // Custom headers first: the request's own auth wins over a custom header
-    // of the same name.
-    const headers = mergeHeaders(
-      requestOptions.headers,
-      apiKey ? { Authorization: `Bearer ${apiKey}` } : {}
-    );
-    response = await fetchImpl(url, {
+    // Custom headers first: the request's own auth and priority win over a
+    // custom header of the same name.
+    const headers = mergeHeaders(requestOptions.headers, {
+      [PRIORITY_HEADER]: MEETING_PRIORITY,
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    });
+    response = await fetchImpl(withPriority(url), {
       method: "POST",
       headers,
       body: form,
@@ -423,6 +440,8 @@ function createSelfHostedMeetingTranscriber({
 }
 
 module.exports = {
+  MEETING_PRIORITY,
+  PRIORITY_HEADER,
   SELF_HOSTED_MEETING_DEFAULTS: DEFAULTS,
   SelfHostedChunkError,
   classifyStatus,
@@ -431,4 +450,5 @@ module.exports = {
   normalizeLanguage,
   postMeetingChunk,
   selfHostedBatchUrl,
+  withPriority,
 };

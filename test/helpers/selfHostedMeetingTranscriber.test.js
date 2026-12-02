@@ -2,10 +2,14 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const {
+  MEETING_PRIORITY,
+  PRIORITY_HEADER,
   classifyStatus,
   createSelfHostedMeetingTranscriber,
+  mergeHeaders,
   normalizeLanguage,
   selfHostedBatchUrl,
+  withPriority,
 } = require("../../src/helpers/selfHostedMeetingTranscriber");
 const { streamingUrl } = require("../../src/helpers/orukeetStreaming");
 
@@ -147,7 +151,7 @@ test("sends one request at a time with the key, WAV and language", async () => {
 
   assert.equal(server.requests.length, 1, "only one request in flight");
   const [first] = server.requests;
-  assert.equal(first.url, URL_);
+  assert.equal(first.url, `${URL_}?priority=meeting`);
   assert.equal(first.init.method, "POST");
   assert.equal(first.init.headers.Authorization, "Bearer secret-key");
   assert.equal(first.init.body.get("language"), "en");
@@ -389,4 +393,50 @@ test("abort cancels the request in flight and pending retries", async () => {
   assert.equal(server.requests.length, 1);
   assert.deepEqual(results, []);
   assert.equal(transcriber.enqueue("mic", chunk(5000, "m2")), false);
+});
+
+test("every chunk is tagged as meeting priority, so dictation can preempt it", async () => {
+  const { server, transcriber } = setup();
+  transcriber.enqueue("system", chunk(0, "s1"));
+  await flush();
+  const [request] = server.requests;
+  assert.equal(MEETING_PRIORITY, "meeting");
+  assert.equal(new URL(request.url).searchParams.get("priority"), "meeting");
+  assert.equal(request.init.headers[PRIORITY_HEADER], "meeting");
+  // The multipart body stays plain OpenAI-compatible.
+  assert.equal(request.init.body.get("priority"), null);
+});
+
+test("priority survives custom headers and an existing query", async () => {
+  const { server, transcriber } = setup({
+    url: "https://stt.example.com/v1/audio/transcriptions",
+    getRequestOptions: () => ({
+      headers: { "x-stt-priority": "dictation", "X-Gateway": "g" },
+      redirect: "error",
+    }),
+  });
+  transcriber.enqueue("mic", chunk(0, "m1"));
+  await flush();
+  const [request] = server.requests;
+  assert.equal(request.init.headers["X-STT-Priority"], "meeting");
+  assert.equal(
+    request.init.headers["x-stt-priority"],
+    undefined,
+    "a custom header can't upgrade it"
+  );
+  assert.equal(request.init.headers["X-Gateway"], "g");
+  assert.equal(request.init.redirect, "error");
+
+  assert.equal(
+    withPriority("http://127.0.0.1:8770/v1/audio/transcriptions?priority=dictation"),
+    "http://127.0.0.1:8770/v1/audio/transcriptions?priority=meeting"
+  );
+});
+
+test("mergeHeaders compares names case-insensitively and keeps the override's spelling", () => {
+  assert.deepEqual(mergeHeaders({ authorization: "old", A: "1" }, { Authorization: "new" }), {
+    A: "1",
+    Authorization: "new",
+  });
+  assert.deepEqual(mergeHeaders(undefined, { B: "2" }), { B: "2" });
 });
